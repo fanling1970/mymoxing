@@ -136,7 +136,7 @@ pub(super) fn browse(url: &str) -> Reply {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("打不开浏览器：{e}"))?;
-    let mut stdout = child.stdout.take().ok_or("浏览器没有输出")?;
+    let stdout = child.stdout.take().ok_or("浏览器没有输出")?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.take(8_000_000).read_to_end(&mut buf);
@@ -166,15 +166,9 @@ pub(super) fn browse(url: &str) -> Reply {
 }
 pub(super) fn search(query: &str, engine: &str) -> Reply {
     if engine == "duckduckgo" {
-        if let Ok(r) = duckduckgo(query) {
-            return r;
-        }
-        return bing(query);
+        return duckduckgo(query).or_else(|_| bing(query));
     }
-    match bing(query) {
-        Ok(r) => r,
-        Err(e) => duckduckgo(query).map_err(|_| e),
-    }
+    bing(query).or_else(|_| duckduckgo(query))
 }
 fn bing(query: &str) -> Reply {
     let url = Url::parse_with_params(
