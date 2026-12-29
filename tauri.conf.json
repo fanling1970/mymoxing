@@ -1,7 +1,7 @@
 {
   "productName": "mymoxing",
   "mainBinaryName": "mymoxing",
-  "version": "3.1.0",
+  "version": "1.0.0",
   "identifier": "local.mymoxing",
   "build": {
     "frontendDist": "frontend"

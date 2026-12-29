@@ -92,6 +92,81 @@ fn win_probe() -> Value {
     *cached = Some((Instant::now(), result.clone()));
     result
 }
+// 显卡使用率 / 已用显存：GPU 性能计数器每次查询要几百毫秒，不能每次监测都重新起进程，
+// 所以常驻一个 powershell 采样进程（gpu-usage.ps1 每 1.5 秒输出一行 JSON），这里只读最新一帧。
+#[cfg(windows)]
+fn win_usage() -> Vec<Value> {
+    static USAGE: Mutex<Option<(Instant, Vec<Value>)>> = Mutex::new(None);
+    static SAMPLER: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
+    // 心跳文件：采样进程发现它超过 60 秒没更新就自己退出，不看监测页时不留在后台空转
+    let _ = std::fs::write(std::env::temp_dir().join("mymoxing-gpu-usage.ping"), b"1");
+    {
+        let mut sampler = SAMPLER.lock().unwrap();
+        let (running, last_exit) = *sampler;
+        // 进程异常退出后隔一会儿再重启，避免起不来时反复拉起
+        if !running && last_exit.map_or(true, |t| t.elapsed() >= Duration::from_secs(30)) {
+            *sampler = (true, last_exit);
+            std::thread::spawn(|| {
+                use std::{
+                    io::{BufRead, BufReader},
+                    os::windows::process::CommandExt,
+                    process::Stdio,
+                };
+                if let Ok(mut child) = Command::new("powershell.exe")
+                    .creation_flags(0x08000000)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        include_str!("../assets/gpu-usage.ps1"),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(out) = child.stdout.take() {
+                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                            let text = line.trim_start_matches('\u{feff}').trim();
+                            if let Ok(v) = serde_json::from_str::<Value>(text) {
+                                if let Some(list) = v["adapters"].as_array() {
+                                    *USAGE.lock().unwrap() = Some((Instant::now(), list.clone()));
+                                }
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                *SAMPLER.lock().unwrap() = (false, Some(Instant::now()));
+            });
+        }
+    }
+    match &*USAGE.lock().unwrap() {
+        Some((at, list)) if at.elapsed() < Duration::from_secs(15) => list.clone(),
+        _ => Vec::new(),
+    }
+}
+// WMI 只给出 LUID，拿不到适配器名字：按已用显存从大到小，对上显存从大到小的适配器
+#[cfg(windows)]
+fn apply_win_usage(gpus: &mut [Value]) {
+    if gpus.iter().any(|g| !g["util"].is_null()) {
+        return; // NVIDIA 那条路已经给了准确数字
+    }
+    let mut rows = win_usage();
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r["used"].as_u64().unwrap_or(0)));
+    let mut slots: Vec<usize> = (0..gpus.len()).collect();
+    slots.sort_by_key(|&i| std::cmp::Reverse(gpus[i]["vram_bytes"].as_u64().unwrap_or(0)));
+    for (row, &i) in rows.iter().zip(slots.iter()) {
+        gpus[i]["util"] = row["util"].clone();
+        gpus[i]["vram_used_bytes"] = row["used"].clone();
+    }
+}
 #[cfg(not(target_os = "macos"))]
 fn sample() -> Vec<Value> {
     let mut cmd = Command::new("nvidia-smi");
@@ -117,7 +192,11 @@ fn sample() -> Vec<Value> {
                 continue;
             }
             let text = name.to_lowercase();
-            if text.contains("microsoft basic") || text.contains("remote display") {
+            if text.contains("microsoft basic")
+                || text.contains("remote display")
+                || text.contains("virtual")
+                || text.contains("indirect display")
+            {
                 continue;
             }
             let vendor = if text.contains("nvidia") {
@@ -133,6 +212,7 @@ fn sample() -> Vec<Value> {
                 || text.contains("radeon(tm) graphics");
             gpus.push(json!({"name":name,"vendor":vendor,"driver":row["driver"],"vram_bytes":row["vram"],"integrated":integrated,"shared":integrated,"backend":"vulkan"}));
         }
+        apply_win_usage(&mut gpus);
         gpus
     }
     #[cfg(not(windows))]

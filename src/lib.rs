@@ -1,3 +1,4 @@
+mod accel;
 mod agent;
 mod engine;
 mod hardware;
@@ -50,7 +51,13 @@ fn dispatch(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Reply {
     } else {
         None
     };
-    for module in [engine::handle, models::handle, media::handle, agent::handle] {
+    for module in [
+        engine::handle,
+        models::handle,
+        media::handle,
+        agent::handle,
+        accel::handle,
+    ] {
         if let Some(reply) = module(cmd, a, ctx, app) {
             return reply;
         }

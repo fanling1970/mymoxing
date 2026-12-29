@@ -30,6 +30,16 @@ const TOOL_DEFS = {
     params: { url: { type: 'string', description: '以 http:// 或 https:// 开头的网址' } },
     required: ['url'],
   },
+  browse_webpage: {
+    desc: '用后台浏览器打开网页，等页面脚本跑完再读正文。网页内容靠 JavaScript 才显示出来时用它（普通「读取网页」可能只拿到空页面）。',
+    params: { url: { type: 'string', description: '以 http:// 或 https:// 开头的网址' } },
+    required: ['url'],
+  },
+  kb_search: {
+    desc: '在用户本机的知识库里搜索资料，返回相关段落和出处（文件名:行号）。问到用户自己资料里的事情时使用。',
+    params: { query: { type: 'string', description: '要找的内容，给几个关键词就行' } },
+    required: ['query'],
+  },
   read_file: {
     desc: '读取用户电脑上的文件内容（支持文本、代码、PDF、Word、PPT、Excel）。会先征得用户同意。',
     params: { path: { type: 'string', description: '完整路径，例如 C:\\Users\\用户名\\Desktop\\笔记.txt' } },
@@ -85,11 +95,21 @@ const TOOL_META = {
   calculator: { label: '计算器', icon: '🧮', note: '准确计算数学表达式' },
   web_search: { label: '联网搜索', icon: '🔎', note: '查最新信息、新闻、价格' },
   web_fetch: { label: '读取网页', icon: '🌐', note: '打开网址，读取正文' },
+  browse_webpage: { label: '后台浏览器', icon: '🖥', note: '网页要跑脚本才显示内容时用它' },
+  kb_search: { label: '查知识库', icon: '📚', note: '在自己电脑上的知识库里找资料' },
   read_file: { label: '读取文件', icon: '📄', note: '读文本、代码、PDF、Word、Excel、PPT', ask: true },
   list_dir: { label: '查看文件夹', icon: '📁', note: '列出文件夹里有哪些文件', ask: true },
   write_file: { label: '写入文件', icon: '✏️', note: '在电脑上新建或覆盖文件', ask: true },
   run_command: { label: '执行命令', icon: '⌨️', note: OS_NAME === 'Windows' ? '运行 PowerShell 命令' : '运行终端命令', ask: true },
 };
+// 工具面板的分组（第一组是联网与计算，第二组要动用户电脑，所以标「每次先问你」）
+const TOOL_GROUPS = [
+  { title: '联网与计算', names: ['get_current_time', 'calculator', 'web_search', 'web_fetch', 'browse_webpage', 'kb_search'] },
+  { title: '电脑文件与命令', badge: '每次先问你', names: ['read_file', 'list_dir', 'write_file', 'run_command'] },
+];
+// 搜索引擎（设置记在本机）
+const SEARCH_ENGINES = { bing: '必应', duckduckgo: 'DuckDuckGo' };
+S.searchEngine = store.get('searchEngine', 'bing');
 S.toolOff = new Set(store.get('toolOff', []));
 const toolOn = (name) => !S.toolOff.has(name);
 function activeToolDefs() {
@@ -124,6 +144,8 @@ function stepLabel(name, a) {
     case 'calculator': return `计算 ${short(a.expression)}`;
     case 'web_search': return `联网搜索「${short(a.query)}」`;
     case 'web_fetch': return `打开网页 ${short(a.url, 60)}`;
+    case 'browse_webpage': return `用后台浏览器打开 ${short(a.url, 60)}`;
+    case 'kb_search': return `查知识库「${short(a.query)}」`;
     case 'read_file': return `读取文件 ${short(a.path, 60)}`;
     case 'list_dir': return `查看文件夹 ${short(a.path, 60)}`;
     case 'write_file': return `写入文件 ${short(a.path, 60)}`;
@@ -163,8 +185,10 @@ async function execTool(name, a) {
       return { text: `现在是 ${d.toLocaleString('zh-CN', { hour12: false })}，${'日一二三四五六'.split('').map((x) => '星期' + x)[d.getDay()]}，时区 ${tz}` };
     }
     case 'calculator': return { text: calc(a.expression) };
-    case 'web_search': return { text: await invoke('tool_web_search', { query: String(a.query || '') }) };
+    case 'web_search': return { text: await invoke('tool_web_search', { query: String(a.query || ''), engine: S.searchEngine || 'bing' }) };
     case 'web_fetch': return { text: await invoke('tool_web_fetch', { url: String(a.url || '') }) };
+    case 'browse_webpage': return { text: await invoke('tool_browse', { url: String(a.url || '') }) };
+    case 'kb_search': return { text: await invoke('tool_kb_search', { query: String(a.query || '') }) };
     case 'read_file': return { text: await invoke('tool_read_file', { path: String(a.path || '') }) };
     case 'list_dir': return { text: await invoke('tool_list_dir', { path: String(a.path || '') }) };
     case 'write_file': return { text: await invoke('tool_write_file', { path: String(a.path || ''), content: String(a.content ?? '') }) };
@@ -737,17 +761,21 @@ function stepsHtml(msg) {
   return `<div class="tsteps"><details class="tstep tmore"><summary><span class="ti">…</span><span class="tl">前面 ${ops} 步${bad ? `（${bad} 步出错或被拒绝）` : ''}</span><span class="ts">展开</span></summary><div class="tsteps">${old.map(one).join('')}</div></details>${st.slice(-6).map(one).join('')}</div>`;
 }
 
-// 工具面板：总开关 + 每个工具单独开关
+// 工具面板：总开关 + 分组的工具开关 + 搜索引擎 + MCP 服务
 function toolMenuHtml() {
-  const items = Object.keys(TOOL_DEFS).map((n) => {
+  const item = (n) => {
     const m = TOOL_META[n] || { label: n, icon: '🔧', note: '' };
-    const on = toolOn(n);
-    return `<label class="tool-item ${S.useTools ? '' : 'dim'}"><span class="ti-ico" aria-hidden="true">${m.icon}</span><span class="ti-txt"><b>${m.label}</b><small>${m.note}${m.ask ? ' · 每次先问你' : ''}</small></span><input type="checkbox" data-change="toolOne" data-n="${n}" ${on ? 'checked' : ''} ${S.useTools ? '' : 'disabled'}></label>`;
-  });
+    return `<label class="tool-item ${S.useTools ? '' : 'dim'}" title="${esc(m.note)}"><span class="ti-ico" aria-hidden="true">${m.icon}</span><span class="ti-txt"><b>${esc(m.label)}</b></span><input type="checkbox" data-change="toolOne" data-n="${n}" ${toolOn(n) ? 'checked' : ''} ${S.useTools ? '' : 'disabled'}></label>`;
+  };
+  const groups = TOOL_GROUPS.map((g) => `<div class="tool-group">${esc(g.title)}${g.badge ? `<span class="tool-badge">${esc(g.badge)}</span>` : ''}</div>${g.names.map(item).join('')}`);
   return `<div class="tool-pop" role="dialog" aria-label="可调用的工具">
-    <div class="tool-head"><div><b>工具调用</b><small>模型回答时可以自己调用下面这些工具</small></div><button type="button" class="switch ${S.useTools ? 'on' : ''}" role="switch" aria-checked="${S.useTools}" aria-label="启用工具调用" data-act="toggleTools"></button></div>
-    <div class="tool-list">${items.join('')}</div>
-    <div class="tool-foot">需要模型支持工具调用（Qwen3、GPT-OSS、DeepSeek 等）。看屏幕、操作鼠标键盘请用「操作电脑」。</div>
+    <div class="tool-head"><b>工具调用</b><button type="button" class="switch ${S.useTools ? 'on' : ''}" role="switch" aria-checked="${S.useTools}" aria-label="启用工具调用" data-act="toggleTools"></button></div>
+    ${groups[0]}
+    <div class="tool-row"><span>搜索引擎</span><select class="tool-select" data-change="searchEngine" aria-label="搜索引擎">${Object.entries(SEARCH_ENGINES).map(([k, v]) => `<option value="${k}" ${(S.searchEngine || 'bing') === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+    ${groups[1]}
+    <div class="tool-group">MCP 服务<button type="button" class="tool-link" data-act="mcpAdd">添加</button></div>
+    <div class="tool-mcp">还没有添加。可以接入 Blender、浏览器、文件系统等，让模型操作其他软件</div>
+    <div class="tool-foot">需要模型支持工具调用，如 Qwen3、GPT-OSS、DeepSeek</div>
   </div>`;
 }
 
@@ -980,6 +1008,8 @@ Object.assign(actions, {
     render();
     toast('已开启操作电脑，告诉它你想做什么，例如「打开记事本写一首诗」');
   },
+  // MCP 服务还没实现，先说清楚，不做假入口
+  mcpAdd: () => toast('MCP 服务还没实现，之后版本会加上'),
 });
 
 // 工具面板：单个工具开关；点面板外面或按 Esc 关闭
@@ -997,6 +1027,10 @@ Object.assign(changeHandlers, {
       store.set('toolOff', []);
     }
     render();
+  },
+  searchEngine: (el) => {
+    S.searchEngine = SEARCH_ENGINES[el.value] ? el.value : 'bing';
+    store.set('searchEngine', S.searchEngine);
   },
 });
 document.addEventListener('mousedown', (e) => {

@@ -66,6 +66,8 @@ const S = {
   autoRecovering: false,
   justImported: null,
   localError: '',
+  accelTab: 'strata', // 加速引擎当前标签
+  accelTune: store.get('accelTune', false), // 启动前先调优
 };
 
 const BPW = { Q2_K: 3.0, Q3_K_M: 3.9, Q4_K_M: 4.85, Q5_K_M: 5.7, Q6_K: 6.6, Q8_0: 8.5, F16: 16, BF16: 16 };
@@ -595,6 +597,51 @@ function argsHtml(r) {
   </details>`;
 }
 
+// ------------------------------------------------------------------ 加速引擎（Strata / Magnitude）
+// 都是开源项目，只支持部分模型；安装、版本、更新在这里，运行参数确认后再接
+function accelHtml() {
+  const tab = S.accelTab === 'magnitude' ? 'magnitude' : 'strata';
+  const st = S.accel?.strata;
+  const ver = S.accel === undefined || S.accel === null
+    ? '正在检测…'
+    : !st?.installed
+      ? '未安装'
+      : st.latest && st.version && st.latest !== st.version
+        ? `<span style="color:var(--clay-ink);font-weight:600">有新版本 ${esc(st.latest)}</span>`
+        : `已是最新版${st.version ? ' ' + esc(st.version) : ''}`;
+  const btn = st?.installed
+    ? '<button class="btn sm" data-act="accelCheck">检查更新</button>'
+    : `<button class="btn sm" data-act="accelInstall" ${S.accelBusy ? 'disabled' : ''}>${S.accelBusy ? '安装中…' : '安装'}</button>`;
+  const cards = {
+    strata: `<div class="accel-card">
+      <div class="accel-title"><b>Strata 引擎</b><span class="tag">开源</span></div>
+      <p>专门跑大 MoE 模型：常用的专家放显卡、其余放内存和硬盘，显存小也能跑大模型，速度常比默认引擎快。只支持 Qwen3.8-Flash-Next、Qwen3.6-35B-A3B、Qwen4-35B-A3B、Ornith-1.5、HY-4-Flash、Inkling-2-Mini、Ling-3.2-Air；显卡要 NVIDIA RTX 20 系列及以上或部分 AMD 显卡。模型文件原地使用；第一次运行会先下载适合你显卡的推理核心（几百 MB）。</p>
+      <p>新版还能运行 Muse-Glimmer 1.5 30B、NemoChonk Nano 和 DeepSeek-V4.1-Flash，也支持部分 Intel Arc 显卡。</p>
+      <div class="accel-ver"><span class="muted">${ver}</span>${btn}</div>
+      <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最快的设置，可能再快一些。每个模型第一次要多等约 20 分钟，调好的结果会记住，以后启动不用再等）</span></label>
+      <button class="btn block" data-act="accelRun" data-e="strata">用 Strata 运行这个模型</button>
+      <div class="accel-sub"><b>下载 Strata 专用模型</b>
+        <div class="muted">Strata 官方为它优化过的模型（例如 Qwen4-35B-A3B 的 .strata 版，要配套的 PLE 查表文件和分词器一起用）。选好后自动下载全部需要的文件并运行，可以断点续传。</div>
+        <select class="input accel-sel" aria-label="Strata 专用模型"><option>Qwen4-35B-A3B · Balanced（下载约 34 GB，16 GB 显卡起）</option></select>
+        <button class="btn block" data-act="accelRun" data-e="strata">运行（已下载）</button>
+      </div>
+    </div>`,
+    magnitude: `<div class="accel-card">
+      <div class="accel-title"><b>Magnitude 引擎</b><span class="tag">开源</span></div>
+      <p>模型比显存大很多时（例如 100 GB 的 MoE 模型配 24 GB 显卡）可能比默认引擎快很多：它会先在你的显卡上调优，并提前把放不下的专家从内存 / 硬盘读进来。只支持 Qwen 3.5 ~ 4、Gemma 4、DeepSeek V4.1、GLM-5.3 Flash、Nemotron 等家族；N 卡要 RTX 30 系列及以上。模型文件原地使用，不用重新下载；第一次运行要先调优，等一两分钟。</p>
+      <button class="btn block" data-act="accelRun" data-e="magnitude">用 Magnitude 运行这个模型</button>
+    </div>`,
+  };
+  return `<section class="card accel"><details data-open="accelOpen" ${S.run.accelOpen ? 'open' : ''}><summary>加速引擎</summary>
+    <p class="accel-intro">模型比显存大很多时（大 MoE 模型），可以换用专门的加速引擎，常比默认引擎快。它们只支持部分模型，都是开源项目；用不了时继续用上面的「启动模型」就好。</p>
+    <div class="seg accel-tabs" role="tablist">
+      <button role="tab" aria-selected="${tab === 'strata'}" class="${tab === 'strata' ? 'on' : ''}" data-act="accelTab" data-t="strata">Strata</button>
+      <button role="tab" aria-selected="${tab === 'magnitude'}" class="${tab === 'magnitude' ? 'on' : ''}" data-act="accelTab" data-t="magnitude">Magnitude</button>
+    </div>
+    ${cards[tab]}
+  </details></section>`;
+}
+
 function pageRun() {
   const r = S.run;
   const sv = S.server;
@@ -606,6 +653,10 @@ function pageRun() {
   const g = primaryGpu();
   const h = S.overview?.hardware;
   const runningThis = sv.running && sv.model_path === r.path;
+  if (S.accel === undefined) {
+    S.accel = null;
+    invoke('accel_info').then((v) => { S.accel = v; if (S.page === 'run') render(); }).catch(() => {});
+  }
 
   if (!locals.length) {
     return `<div class="page"><h1>运行</h1>${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}<div class="card empty">还没有模型。<br><button class="btn primary" style="margin-top:12px" data-act="go" data-page="models">去下载模型</button></div></div>`;
@@ -666,7 +717,10 @@ function pageRun() {
     ${diffusion ? diffusionCard : `${r.error ? runErrorHtml(r.error) : ''}
     ${r.starting || (runningThis && !sv.ready) ? `<section class="card loadcard" id="loadcard" aria-live="polite">${loadHtml()}</section>` : ''}
     <div class="split">
-      <section class="card stack" style="gap:16px" aria-label="自动分层规划">${planHtml}</section>
+      <div class="stack" style="gap:14px">
+        <section class="card stack" style="gap:16px" aria-label="自动分层规划">${planHtml}</section>
+        ${accelHtml()}
+      </div>
       <section class="card side-card stack" style="gap:20px" aria-label="运行设置">
         <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度${p ? ` · 当前 ${p.ctx / 1024}K` : ''}</div><div class="radios" role="radiogroup" aria-label="上下文长度">${ctxs}</div><div class="muted" style="font-size:12px">越长越能读长文档，但更占显存。「自动」会选不降速的最大值。</div></div>
         <div class="opt"><div><div class="t">思考模式</div><div class="s">先想再答，更准但更慢（支持的模型才有效）</div></div><button class="switch ${S.thinking ? 'on' : ''}" role="switch" aria-checked="${S.thinking}" aria-label="思考模式" data-act="toggleThinking"></button></div>
@@ -918,6 +972,10 @@ function pageSettings() {
     invoke('images_dir_path').then((p) => { S.imagesDirPath = p; const el = $('#st-imgdir'); if (el) el.placeholder = '默认：' + p; }).catch(() => {});
   }
   if (!s) return '<div class="page"><h1>设置</h1></div>';
+  if (S.kbInfo === undefined) {
+    S.kbInfo = null;
+    invoke('kb_info').then((v) => { S.kbInfo = v; if (S.page === 'settings') render(); }).catch(() => {});
+  }
   if (S.autostart === undefined && !S.autostartLoading) {
     S.autostartLoading = true;
     invoke('get_autostart').then((v) => { S.autostart = !!v; if (S.page === 'settings') render(); }).catch(() => { S.autostart = false; });
@@ -930,6 +988,11 @@ function pageSettings() {
       <h2 style="font-size:17px">模型存放</h2>
       <div class="field"><label for="st-dir">模型目录</label><div class="row"><input class="input" id="st-dir" style="flex:1" value="${esc(s.models_dir)}"><button class="btn" data-act="pickDir">选择…</button></div><div class="help">放在剩余空间大的固态硬盘上，加载更快。已下载的模型不会自动搬家。</div></div>
       <div class="field"><label for="st-imgdir">作品保存位置（画图 / 视频）</label><div class="row"><input class="input" id="st-imgdir" style="flex:1" value="${esc(s.images_dir || '')}" placeholder="${esc(S.imagesDirPath ? '默认：' + S.imagesDirPath : '默认：图片/mymoxing')}"><button class="btn" data-act="pickImgDir">选择…</button></div><div class="help">留空用默认位置。生成后提示「保存图片失败：找不到指定的文件」时，换成一个普通文件夹（例如 D:\\mymoxing作品）再保存设置。</div></div>
+    </section>
+    <section class="card form">
+      <h2 style="font-size:17px">知识库</h2>
+      <div class="between"><div><b>${S.kbInfo ? `${S.kbInfo.count} 个文档` : '本地知识库'}</b><div class="help">对话里打开「查知识库」后，模型会在这些文档里找资料。支持 txt、md、pdf、Word、Excel、网页等，文件只保存在本机。</div>${S.kbInfo ? `<div class="help mono" style="font-size:11.5px;word-break:break-all">${esc(S.kbInfo.dir)}</div>` : ''}</div>
+        <div class="row"><button class="btn" data-act="kbAdd">添加文档…</button><button class="btn" data-act="kbOpen">打开文件夹</button></div></div>
     </section>
     <section class="card form">
       <h2 style="font-size:17px">界面</h2>
@@ -1644,6 +1707,36 @@ const actions = {
     if (p) $('#st-dir').value = p;
   },
   openAppDir: () => call('open_path', { path: S.engine ? S.engine.server_path.replace(/[\\/]engines[\\/].*$/, '') : S.settings.models_dir }),
+  kbAdd: async () => {
+    const n = await call('kb_add');
+    if (!n) return;
+    toast(`已往知识库里加入 ${n} 个文档`);
+    S.kbInfo = undefined;
+    render();
+  },
+  kbOpen: () => call('kb_open'),
+  accelTab: (d) => {
+    S.accelTab = d.t === 'magnitude' ? 'magnitude' : 'strata';
+    render();
+  },
+  accelCheck: async () => {
+    const v = await call('accel_check');
+    S.accel = v;
+    render();
+    toast(v?.strata?.latest ? `最新版 ${v.strata.latest}` : '没查到最新版本，稍后再试');
+  },
+  accelInstall: async () => {
+    S.accelBusy = true;
+    render();
+    try {
+      S.accel = await call('accel_install');
+    } finally {
+      S.accelBusy = false;
+      render();
+    }
+  },
+  // 运行交给引擎的参数（模型格式、启动参数）还没确认，先明确告诉用户，不猜着接
+  accelRun: () => toast('Strata / Magnitude 的运行参数还没确认，确认后再接上'),
   redetectGpu: async () => {
     toast('正在重新检测硬件…');
     await loadOverview(true);
@@ -1691,6 +1784,10 @@ const changeHandlers = {
     S.run.path = el.value;
     S.run.error = '';
     refreshPlan();
+  },
+  accelTune: (el) => {
+    S.accelTune = !!el.checked;
+    store.set('accelTune', S.accelTune);
   },
 };
 

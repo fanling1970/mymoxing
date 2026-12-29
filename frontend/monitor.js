@@ -79,12 +79,14 @@ function monBody() {
   ];
   d.gpus.forEach((g, i) => {
     const vp = g.vram_total ? (g.vram_used * 100) / g.vram_total : null;
+    // 刚打开监测页时采样进程还没出第一帧，先不提示「读不到」
+    const idle = i === 0 && S.mon.hist.gpu.length < 2;
     const chips = [
       g.temp != null ? `<span class="mon-chip ${g.temp >= 85 ? 'bad' : g.temp >= 75 ? 'warn' : ''}">${MON_ICO.temp}${Math.round(g.temp)} ℃</span>` : '',
       g.power != null ? `<span class="mon-chip">${MON_ICO.power}${Math.round(g.power)}${g.power_limit ? ` / ${Math.round(g.power_limit)}` : ''} W</span>` : '',
     ].join('');
-    cards.push(monCard(`显卡${d.gpus.length > 1 ? ' ' + (i + 1) : ''}`, pct(g.util), `${esc(shortGpu(g.name))}${g.util == null ? '<br>这块显卡读不到使用率' : ''}`, i === 0 ? S.mon.hist.gpu : null, 'c3', g.temp != null && g.temp >= 85 ? 'bad' : '', 'gpu', g.util, chips));
-    cards.push(monCard(`显存${d.gpus.length > 1 ? ' ' + (i + 1) : ''}`, pct(vp), `${fmtSize(g.vram_used)} / ${fmtSize(g.vram_total)}`, i === 0 ? S.mon.hist.vram : null, 'c4', lvl(vp, 90, 97), 'vram', vp));
+    cards.push(monCard(`显卡${d.gpus.length > 1 ? ' ' + (i + 1) : ''}`, pct(g.util), `${esc(shortGpu(g.name))}${g.util == null && !idle ? '<br>这块显卡读不到使用率' : ''}`, i === 0 ? S.mon.hist.gpu : null, 'c3', g.temp != null && g.temp >= 85 ? 'bad' : '', 'gpu', g.util, chips));
+    cards.push(monCard(`显存${d.gpus.length > 1 ? ' ' + (i + 1) : ''}`, pct(vp), `${g.vram_used == null ? '—' : fmtSize(g.vram_used)} / ${fmtSize(g.vram_total)}`, i === 0 ? S.mon.hist.vram : null, 'c4', lvl(vp, 90, 97), 'vram', vp));
   });
   const procs = d.procs.length
     ? `<table class="mon-procs"><tr><th>进程</th><th>CPU</th><th>内存</th></tr>${d.procs.map((p) => `<tr><td><span class="mon-pdot" aria-hidden="true"></span>${esc(p.name)}</td><td>${pct(p.cpu)}</td><td>${fmtSize(p.mem)}</td></tr>`).join('')}</table>`

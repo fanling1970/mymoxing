@@ -12,8 +12,51 @@ S.ag = {
   abort: null,
   tree: '',
   treeWs: '',
+  tplCat: '日常办公',
 };
 S.ag.tasks.forEach((t) => t.messages.forEach((m) => { if (m.role === 'assistant') m.done = true; }));
+
+// ------------------------------------------------------------------ 模板
+// 点一个模板就把它填进输入框，用户改掉【】里的内容再发送
+const AG_TPL_CATS = ['日常办公', '代码开发', '设计创意', '学习研究', '文件整理'];
+const AG_TPLS = [
+  { cat: '日常办公', title: '整理会议纪要', text: '把【会议记录.txt】整理成会议纪要：议题、结论、待办事项（负责人、截止时间），按议题分节，最后单列一份待办清单，保存成 会议纪要.md。' },
+  { cat: '日常办公', title: 'Excel 数据分析', text: '分析【销售数据.xlsx】：按月份和地区汇总，找出增长最快和下滑最多的项目，给出可能的原因和建议，最后整理成一张新表格存到同一个文件夹。' },
+  { cat: '日常办公', title: '写周报', text: '根据【本周工作记录.txt】写一份周报：本周完成、遇到的问题、下周计划，语气平实，不超过 400 字，保存成 周报.md。' },
+  { cat: '日常办公', title: '合同要点提取', text: '读一下【合同.pdf】，列出双方的义务、付款条款、违约责任，以及需要注意的风险点，整理成 合同要点.md。' },
+  { cat: '日常办公', title: '竞品调研', text: '联网搜索【产品名】的主要竞争对手，对比功能、价格和用户评价，整理成表格保存到 竞品对比.md，并给出结论。' },
+  { cat: '日常办公', title: '批量写邮件', text: '根据【客户名单.csv】给每位客户写一封个性化的节日问候邮件草稿，每封保存成单独的 txt 文件放到 邮件草稿 文件夹里。' },
+  { cat: '日常办公', title: '文档转 Markdown', text: '把这个文件夹里的 Word 文档都转换成 Markdown，图片单独放到 images 文件夹里，文件名保持不变。' },
+  { cat: '日常办公', title: '照片按日期重命名', text: '把这个文件夹里的照片按拍摄日期重命名为 2026-01-01_001.jpg 这种格式，先列出重命名前后的对照表给我确认，再执行。' },
+  { cat: '代码开发', title: '做一个网页小工具', text: '做一个【番茄钟/待办清单】网页，只用一个 index.html（样式和脚本写在里面），打开就能用，手机上也正常显示。' },
+  { cat: '代码开发', title: '跑起来并修掉报错', text: '读一下这个项目，按 README 把依赖装好并运行起来，把遇到的报错逐个修好，最后告诉我启动命令。' },
+  { cat: '代码开发', title: '补一份 README', text: '读一下这个项目，写一份 README.md：项目是做什么的、怎么安装、怎么运行、常见问题和目录说明。' },
+  { cat: '代码开发', title: '加单元测试', text: '给【核心模块】补单元测试，覆盖主要分支和边界情况，跑通后把结果贴给我。' },
+  { cat: '设计创意', title: '做一张活动海报', text: '用 HTML/CSS 做一张【活动主题】海报，尺寸 1080×1440，配色干净、留白足，保存成 poster.html 和 poster.png。' },
+  { cat: '设计创意', title: '写一版产品落地页', text: '给【产品名】写一个落地页：一句话卖点、功能三点、价格、常见问题，做成单文件 HTML，风格清爽。' },
+  { cat: '设计创意', title: '配一套配色方案', text: '给【项目】配一套配色：主色、辅色、背景、文字，给出十六进制值和在浅色/深色主题下的用法，并做成一个预览页面。' },
+  { cat: '设计创意', title: '设计一组图标', text: '为【功能列表】设计一组线性图标，统一 24×24、2px 描边，用 SVG 保存到 icons 文件夹，再做一页预览。' },
+  { cat: '学习研究', title: '读论文做笔记', text: '读一下【论文.pdf】，用中文整理成笔记：研究问题、方法、实验结论、局限，以及和我关心的问题有什么关系。' },
+  { cat: '学习研究', title: '把这个项目讲明白', text: '读一下这个项目的代码，用中文讲清楚整体结构、关键流程和数据存在哪，并画一份目录说明。' },
+  { cat: '学习研究', title: '整理知识卡片', text: '把【笔记.md】里的内容整理成知识卡片，每张一个概念：一句话定义、要点、例子，保存成 知识卡片.md。' },
+  { cat: '学习研究', title: '出一份复习提纲', text: '根据【资料文件夹】里的内容出一份复习提纲，按章节列要点，标出容易考和容易混的地方。' },
+  { cat: '文件整理', title: '按类型归档', text: '整理这个文件夹：按文件类型分到图片、文档、表格、压缩包等子文件夹里，重名的不覆盖，最后给我一份清单。' },
+  { cat: '文件整理', title: '清理重复文件', text: '找出这个文件夹里内容重复的文件，先列出来给我确认，确认后再把多余的删掉（保留最早的一个）。' },
+  { cat: '文件整理', title: '按规则批量改名', text: '把这个文件夹里的文件按【规则，例如 日期_项目_序号】批量重命名，先给出改名前后对照表，确认后再执行。' },
+  { cat: '文件整理', title: '整理下载文件夹', text: '整理【下载文件夹】：按月份建子文件夹把文件归位，安装包和临时文件单独放一处，最后告诉我腾出了多少空间。' },
+];
+
+function agTplHtml() {
+  const cat = AG_TPL_CATS.includes(S.ag.tplCat) ? S.ag.tplCat : '日常办公';
+  const cards = AG_TPLS.map((t, i) => ({ ...t, i })).filter((t) => t.cat === cat);
+  return `<div class="ag-tpl" id="agTplBox">
+    <div class="ag-tpl-head"><b>从模板开始</b><span class="muted">点一个模板填进输入框，把【】里的内容换成你自己的再发送。</span></div>
+    <div class="ag-tpl-cats">${AG_TPL_CATS.map((c) => `<button type="button" class="chip ${c === cat ? 'on' : ''}" data-act="agentTplCat" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+    <div class="ag-tpl-grid">${cards
+      .map((t) => `<button type="button" class="ag-tpl-card" data-act="agentTpl" data-i="${t.i}"><b>${esc(t.title)}</b><span>${esc(t.text)}</span></button>`)
+      .join('')}</div>
+  </div>`;
+}
 
 function curTask() {
   return S.ag.tasks.find((t) => t.id === S.ag.id);
@@ -439,9 +482,8 @@ function pageAgent() {
     : `<div class="welcome ag-welcome"><h1>交给 Agent 一个任务</h1>
         <p>它会在工作文件夹里自己规划、建文件、写代码、运行测试，直到完成。</p>
         ${ws ? '' : '<p><button class="btn primary" data-act="pickWs">选择工作文件夹</button></p>'}
-        <div class="ag-examples">${['做一个番茄钟网页，打开 index.html 就能用', '写个 Python 脚本，把这个文件夹里的图片批量压缩到 1080p', '读一下这个项目，写一份 README.md 说明怎么运行', '整理这个文件夹：按文件类型分到不同子文件夹里']
-          .map((x) => `<button class="chip" data-act="agentExample" data-t="${esc(x)}">${esc(x)}</button>`).join('')}</div>
-        ${usingApi() ? '' : '<p class="muted" style="font-size:12.5px;margin-top:14px">长任务对模型要求高：本地建议用 27B 以上、支持工具调用的模型；也可以在顶部切换到 DeepSeek 等第三方 API。</p>'}</div>`;
+        ${agTplHtml()}
+        ${usingApi() ? '' : '<p class="muted ag-tip">长任务对模型要求高：本地建议用 27B 以上、支持工具调用的模型；也可以在顶部切换到 DeepSeek 等第三方 API。</p>'}</div>`;
   const ready = srcReady();
   return `<div class="chat-wrap ag-wrap">
     <div class="chat-list"><button class="btn block" data-act="newTask" style="margin-bottom:10px">+ 新任务</button>${list || '<div class="muted" style="font-size:12.5px;padding:6px">还没有任务</div>'}</div>${paneSplit('ag-list', 'left')}
@@ -480,8 +522,7 @@ function agentSideHtml(t) {
   }
   if (ws && !S.ag.tree) loadTree(ws);
   return `<div class="ag-sec"><h3>计划${todos.length ? ` <span class="muted">${todos.filter((x) => x.status === 'done').length}/${todos.length}</span>` : ''}</h3>${plan}</div>
-    <div class="ag-sec"><h3>改动的文件</h3>${files}</div>
-    <div class="ag-sec"><div class="between"><h3>工作文件夹</h3>${ws ? '<a href="#" data-act="refreshTree" style="font-size:12px">刷新</a>' : ''}</div>${ws ? `<pre class="ag-tree">${esc(S.ag.tree || '读取中…')}</pre>` : '<div class="muted ag-empty">还没有选择</div>'}</div>`;
+    <div class="ag-sec"><h3>改动过的文件</h3>${files}</div>    <div class="ag-sec"><div class="between"><h3>工作文件夹</h3>${ws ? '<a href="#" data-act="refreshTree" style="font-size:12px">刷新</a>' : ''}</div>${ws ? `<pre class="ag-tree">${esc(S.ag.tree || '读取中…')}</pre>` : '<div class="muted ag-empty">还没有选择</div>'}</div>`;
 }
 let treeLoading = false;
 async function loadTree(ws) {
@@ -538,10 +579,19 @@ Object.assign(actions, {
     saveTasks();
     render();
   },
-  agentExample: (d) => {
+  // 点模板：整段填进输入框，聚焦好改【】里的部分
+  agentTpl: (d) => {
+    const t = AG_TPLS[+d.i];
     const ta = $('#msgInput');
-    ta.value = d.t;
+    if (!t || !ta) return;
+    ta.value = t.text;
     ta.focus();
+  },
+  // 切换模板分类：只换模板区，输入框里已经写的内容不动
+  agentTplCat: (d) => {
+    S.ag.tplCat = d.cat;
+    const box = $('#agTplBox');
+    if (box) box.outerHTML = agTplHtml();
   },
 });
 

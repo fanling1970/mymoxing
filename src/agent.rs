@@ -1,6 +1,7 @@
 mod api;
 mod computer;
 mod files;
+mod knowledge;
 mod web;
 mod workspace;
 pub use workspace::shutdown;
@@ -37,7 +38,12 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &tauri::AppHandle) -> Option
                 workspace::run(&cwd, name, &args)
             }
             "tool_web_fetch" => web::fetch(arg(a, "url")?),
-            "tool_web_search" => web::search(arg(a, "query")?),
+            "tool_browse" => web::browse(arg(a, "url")?),
+            "tool_web_search" => web::search(arg(a, "query")?, a["engine"].as_str().unwrap_or("bing")),
+            "tool_kb_search" => knowledge::search(&ctx.root, arg(a, "query")?),
+            "kb_info" => knowledge::info(&ctx.root),
+            "kb_add" => knowledge::add(&ctx.root),
+            "kb_open" => knowledge::open(&ctx.root),
             "load_attachments" | "pick_attachments" => files::attachments(cmd, a),
             "save_image_file" | "save_text_file" => files::save(cmd, a),
             "computer_screenshot" => computer::shot(),

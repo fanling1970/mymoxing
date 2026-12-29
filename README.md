@@ -28,7 +28,7 @@ cargo tauri build --bundles nsis
 
 仓库自带 GitHub Actions 工作流 [.github/workflows/build.yml](.github/workflows/build.yml)：
 推送到 `main` 后会在 `windows-latest` 上构建 NSIS 安装包，产物名为 `mymoxing-windows-nsis`
-（同时在 `target/release/bundle` 下生成 `mymoxing_3.1.0_x64-setup.exe`）。
+（同时在 `target/release/bundle` 下生成 `mymoxing_1.0.0_x64-setup.exe`）。
 
 没有本地 Rust 环境时，直接推送让 CI 构建即可。
 
