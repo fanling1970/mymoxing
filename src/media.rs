@@ -42,7 +42,7 @@ fn images(ctx: &Ctx, app: &AppHandle) -> Result<PathBuf, String> {
         app.path()
             .picture_dir()
             .unwrap_or_else(|_| ctx.root.clone())
-            .join("LocModel")
+            .join("mymoxing")
     } else {
         PathBuf::from(s(&settings, "images_dir"))
     })

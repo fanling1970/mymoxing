@@ -1,4 +1,4 @@
-// LocModel —— 前端逻辑（原生 JS，无需打包）
+// mymoxing —— 前端逻辑（原生 JS，无需打包）
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -33,20 +33,14 @@ async function call(cmd, args) {
     return await invoke(cmd, args);
   } catch (e) {
     const msg = typeof e === 'string' ? e : e?.message || String(e);
-    if (msg !== '已取消' && !/^(NEED_ACCEL|MEMBER_EXPIRED|NO_GGUF)\|/.test(msg)) toast(msg.split('\n')[0], 5000);
+    if (msg !== '已取消' && !/^NO_GGUF\|/.test(msg)) toast(msg.split('\n')[0], 5000);
     throw e;
   }
 }
 
 // ------------------------------------------------------------------ 状态
 const S = {
-  slow: {},
-  stall: {},
   dlBase: {},
-  // 每个下载怎么重新开始（开通高速下载后切线路用）
-  dlRestart: {},
-  dlArgs: {},
-  dlJobs: {},
   page: 'overview',
   settings: null,
   overview: null,
@@ -66,15 +60,12 @@ const S = {
   streaming: false,
   abort: null,
   previews: new Set(),
-  net: { hf_ok: true, gh_ok: true, checked: false },
-  accel: { member: false, token: '', expires: 0, device_id: '', lines: [] },
   modal: null,
   importing: null,
   crash: null,
   autoRecovering: false,
   justImported: null,
   localError: '',
-  lineTests: null,
 };
 
 const BPW = { Q2_K: 3.0, Q3_K_M: 3.9, Q4_K_M: 4.85, Q5_K_M: 5.7, Q6_K: 6.6, Q8_0: 8.5, F16: 16, BF16: 16 };
@@ -110,11 +101,8 @@ function placeText(plan) {
   if (plan.ram_bytes <= 0 && plan.disk_bytes <= 0 && plan.gpu_bytes > 0) return '全部放进显卡';
   return parts.join(' + ');
 }
-// 线路名只显示「加速服务」，不显示具体的第三方镜像站（旧版本后端报的名字也换掉）
-const routeName = (r) => String(r || '').replace(/国内镜像\s*hf-mirror|hf-mirror(\.com)?/gi, '加速服务');
 function dlHtml(p) {
   if (!p) return '';
-  if (p.route) p = { ...p, route: routeName(p.route) };
   if (p.status === 'error') return `<div class="dl"><div class="top"><b style="color:var(--red-ink)">下载失败</b></div><div class="muted" style="font-size:12px">${esc(p.message)}</div></div>`;
   const pct = p.total ? Math.min(100, (p.done / p.total) * 100) : 0;
   const left = p.speed > 0 && p.total ? Math.max(0, (p.total - p.done) / p.speed) : 0;
@@ -125,30 +113,16 @@ function dlHtml(p) {
   const pctTxt = pct > 0 && pct < 10 ? pct.toFixed(1) : pct.toFixed(0);
   const doneTxt = p.done > 0 && p.done < GB ? `${Math.max(1, Math.round(p.done / 1024 / 1024))} MB` : fmtGB(p.done);
   const label = p.status === 'cancelled' ? '已暂停' : p.status === 'done' ? '完成' : starting ? '准备中' : `${pctTxt}%`;
-  // 还没收到数据时后端没报线路名：开通了高速下载就按加速服务提示
-  const accelRoute = p.route ? /^(加速服务|高速下载)/.test(p.route) : !!S.accel?.member;
-  // 中国大陆的会员走高速线路时：开着 VPN / 代理（尤其是全局、TUN 模式）流量会绕到国外再回来，速度反而慢
-  const vpnTip = p.status === 'downloading' && accelRoute && S.accel?.member && isMainland()
-    ? '<div class="muted" style="font-size:11.5px;margin-top:4px">提示：如果电脑开着 VPN / 代理类软件，请先关闭再下载，否则会影响加速效果。</div>'
-    : '';
-  const startTip = accelRoute ? '加速服务正在启动中，请稍等，马上开始…' : /^官方源/.test(p.route || '') ? '正在连接官方源，请稍等，马上开始…' : '正在连接下载服务器，请稍等，马上开始…';
+  // 还没收到数据时后端没报线路名：先按通用提示显示
+  const startTip = /^官方源/.test(p.route || '') ? '正在连接官方源，请稍等，马上开始…' : '正在连接下载服务器，请稍等，马上开始…';
   return `<div class="dl">
     <div class="top"><b>${label}</b><span class="muted">${[p.route ? esc(p.route) : '', p.status === 'downloading' && !starting ? fmtSpeed(p.speed) : ''].filter(Boolean).join(' · ')}</span></div>
     <div class="bar thin${starting ? ' dl-starting' : ''}"><i class="c-gpu" style="width:${starting ? 100 : pct}%"></i></div>
     <div class="between" style="font-size:11px"><span class="muted">${starting ? startTip : `${doneTxt} / ${fmtGB(p.total)}${p.file_count > 1 ? ` · 第 ${Math.min(p.file_index + 1, p.file_count)}/${p.file_count} 个文件` : ''}${eta ? ' · 剩余' + eta : ''}`}</span>
     ${p.status === 'downloading' ? `<button class="btn sm" data-act="cancelDl" data-id="${esc(p.id)}">暂停</button>` : ''}</div>
-    ${vpnTip}
   </div>`;
 }
 // 这次下载（同一条线路）开始时已有多少：断点续传时从已下载的部分算起
-// 是不是在中国大陆（看系统时区；开着 VPN 时网络检测不准，时区不受影响）
-function isMainland() {
-  try {
-    return ['Asia/Shanghai', 'Asia/Chongqing', 'Asia/Chungking', 'Asia/Harbin', 'Asia/Urumqi', 'PRC'].includes(Intl.DateTimeFormat().resolvedOptions().timeZone);
-  } catch {
-    return false;
-  }
-}
 function dlStarting(p) {
   const b = S.dlBase[p.id];
   if (!b || b.route !== (p.route || '')) {
@@ -309,10 +283,6 @@ function pageOverview() {
 }
 
 // ------------------------------------------------------------------ 页面：模型
-function routeHint() {
-  if (S.accel.member) return `<span class="muted" style="font-size:12px">下载走高速下载服务</span>`;
-  return '';
-}
 
 // ------------------------------------------------------------------ 模型加载进度
 function diskOfPath(path) {
@@ -461,8 +431,6 @@ function searchPane() {
     body = `<div class="between"><div class="row"><button class="btn sm" data-act="searchBack">← 返回结果</button><h3 class="mono">${esc(s.repo)}</h3></div></div><div class="list">${rows}</div>`;
   } else if (s.loading) {
     body = '<div class="empty">搜索中…</div>';
-  } else if (s.needAccel) {
-    body = `<div class="empty">暂时无法从官方源搜索模型，开通高速下载服务后就能搜索和下载。<br><button class="btn primary sm" style="margin-top:10px" data-act="searchAccel">开通高速下载</button></div>`;
   } else if (s.hits) {
     body = s.hits.length
       ? `<div class="list">${s.hits
@@ -494,7 +462,7 @@ function pageModels() {
   else if (t === 'image') body = imageModelsPane();
   else body = searchPane();
   return `<div class="page">
-    <div class="page-head"><h1>模型</h1><div class="row">${routeHint()}<button class="btn" data-act="importGguf" ${S.importing ? 'disabled' : ''}>${S.importing ? '正在导入…' : '导入本地 GGUF'}</button></div></div>
+    <div class="page-head"><h1>模型</h1><div class="row"><button class="btn" data-act="importGguf" ${S.importing ? 'disabled' : ''}>${S.importing ? '正在导入…' : '导入本地 GGUF'}</button></div></div>
     ${S.importing ? `<div class="notice" role="status"><div><b>正在导入：${esc(S.importing)}</b><p>正在读取模型信息（架构、层数、量化），通常几秒钟。不会复制文件，模型还在原来的位置。</p></div><span class="spinner" aria-hidden="true"></span></div>` : ''}
     <div class="tabs" role="tablist">
       <button role="tab" class="${t === 'rec' ? 'on' : ''}" data-act="tab" data-t="rec">推荐模型</button>
@@ -742,10 +710,10 @@ function newChat() {
   saveChats();
 }
 
-/** 日志一行上色：错误红、警告黄、LocModel 自己的提示蓝、时间戳灰 */
+/** 日志一行上色：错误红、警告黄、mymoxing 自己的提示蓝、时间戳灰 */
 function logLine(line) {
   const s = String(line);
-  const cls = /(^|\s)E\s|error|错误|失败|CUDA error|illegal|misaligned/i.test(s) ? 'del' : /(^|\s)W\s|warn/i.test(s) ? 'warn' : /^\[LocModel\]/.test(s) ? 'fn' : '';
+  const cls = /(^|\s)E\s|error|错误|失败|CUDA error|illegal|misaligned/i.test(s) ? 'del' : /(^|\s)W\s|warn/i.test(s) ? 'warn' : /^\[mymoxing\]/.test(s) ? 'fn' : '';
   const m = s.match(/^(\d+\.\d+\.\d+\.\d+\s+)([\s\S]*)$/);
   const body = m ? m[2] : s;
   const head = m ? `<span class="t-com">${esc(m[1])}</span>` : '';
@@ -919,12 +887,6 @@ function updateStreamingMessage(mi) {
 // sendMessage / retryLast / streamReply 在 agent.js（附件、工具调用、操作电脑）
 
 // ------------------------------------------------------------------ 页面：设置
-function fmtDate(sec) {
-  if (!sec) return '';
-  if (sec >= 4102444800) return '终身';
-  const d = new Date(sec * 1000);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
 
 // 设置页「显卡」：显示检测结果；检测不到或显存不对时可以手动指定
 function gpuSection() {
@@ -949,67 +911,6 @@ function gpuSection() {
     </section>`;
 }
 
-// 下载服务器：把每条线路（m1、m2）解析出的所有服务器拉平成「下载服务器 1、2、3…」，逐台测延迟，用户自由切换
-function nodesHtml() {
-  const a = S.accel;
-  const nodes = a.nodes || [];
-  if (!nodes.length) return '';
-  const testing = S.lineTesting;
-  const auto = !a.preferred;
-  const pings = (S.serverPings || []).filter((p) => p.ip);
-  const okMs = pings.filter((p) => p.ok).map((p) => p.ms);
-  const bestMs = okMs.length ? Math.min(...okMs) : 0;
-  const msColor = (ms) => (ms <= 120 ? '#2E7D4F' : ms <= 250 ? 'var(--clay-ink)' : 'var(--red-ink)');
-  let rows;
-  if (!S.serverPings) {
-    rows = `<div class="muted" style="font-size:12.5px;padding:6px 0">${testing ? '正在解析下载服务器并测试延迟…' : '点「测试延迟」查看每台下载服务器的延迟'}</div>`;
-  } else if (!pings.length) {
-    rows = '<div style="font-size:12.5px;color:var(--red-ink);padding:6px 0">没有解析到下载服务器，请检查网络后重试</div>';
-  } else {
-    rows = pings
-      .map((p, k) => {
-        const cur = a.preferred === p.line && a.preferred_ip === p.ip;
-        const lat = p.ok
-          ? `<span class="mono" style="color:${msColor(p.ms)}">${p.ms} ms</span>${p.ms === bestMs ? ' <span class="tag" style="font-size:11px">最快</span>' : ''}`
-          : '<span style="color:var(--red-ink)">超时</span>';
-        const btn = cur
-          ? '<span class="tag clay">使用中</span>'
-          : `<button class="btn sm" data-act="useServer" data-url="${esc(p.line)}" data-ip="${esc(p.ip)}" ${testing || !p.ok ? 'disabled' : ''}>使用</button>`;
-        return `<div class="between" style="font-size:13px;min-height:32px;gap:10px;border-top:1px solid var(--line)"><span style="flex:1">下载服务器 ${k + 1}</span><span style="width:130px;text-align:right">${lat}</span><span style="width:84px;text-align:right">${btn}</span></div>`;
-      })
-      .join('');
-  }
-  // 中国大陆网络（连不上 HuggingFace）：国内加速线路直接用本地网络下载，比绕到国外的下载服务器快得多。
-  // 不管下面选了哪台服务器，都先用它；速度不够时才自动换下面的下载服务器
-  const cnNet = S.net?.checked && S.net.hf_ok === false && S.settings?.hf_mirror !== 'off';
-  if (cnNet) {
-    rows = `<div class="between" style="font-size:13px;min-height:32px;gap:10px"><span style="flex:1"><b>最快加速</b> <span class="muted" style="font-size:12px">国内网络专用，用本地网络直接下载</span></span><span style="width:130px;text-align:right"><span class="tag" style="font-size:11px">推荐</span></span><span style="width:84px;text-align:right"><span class="tag clay">优先使用</span></span></div>` + rows;
-  }
-  const curIdx = pings.findIndex((p) => p.line === a.preferred && p.ip === a.preferred_ip);
-  const curTxt = auto ? '当前：自动分配服务器' : curIdx >= 0 ? `当前：下载服务器 ${curIdx + 1}（连不上时自动换其他服务器）` : '当前：已指定服务器（连不上时自动换其他服务器）';
-  return `<div class="stack" style="gap:2px;background:var(--sunk);border-radius:10px;padding:12px 14px">
-    <div class="between" style="margin-bottom:6px"><b style="font-size:13.5px">下载服务器</b>
-      <div class="row" style="gap:8px">${auto ? '' : `<button class="btn sm" data-act="autoServer" ${testing ? 'disabled' : ''}>改回自动</button>`}
-      <button class="btn sm primary" data-act="testLines" ${testing ? 'disabled' : ''}>${testing ? '正在测试…' : '测试延迟'}</button></div></div>
-    ${rows}
-    <div class="muted" style="font-size:12px;margin-top:6px">${cnNet ? '检测到国内网络：下载时总是先用「最快加速」，速度不够时才换下面的下载服务器（下面选的服务器只影响备用顺序）。' : ''}${curTxt}。ping 值越低意味着网络越稳定，但不代表下载速度越快，建议切换不同的服务器试试。</div>
-  </div>`;
-}
-function refreshNodes() {
-  const el = document.getElementById('nodeBox');
-  if (el) el.innerHTML = nodesHtml();
-}
-async function runPingTest() {
-  if (S.lineTesting) return;
-  S.lineTesting = true;
-  refreshNodes();
-  try {
-    S.serverPings = await call('ping_servers');
-  } catch {}
-  S.lineTesting = false;
-  refreshNodes();
-}
-
 function pageSettings() {
   const s = S.settings;
   if (S.imagesDirPath === undefined) {
@@ -1022,36 +923,22 @@ function pageSettings() {
     invoke('get_autostart').then((v) => { S.autostart = !!v; if (S.page === 'settings') render(); }).catch(() => { S.autostart = false; });
   }
   const e = S.engine;
-  const a = S.accel;
   const f = (id, label, val, help, type = 'text', ph = '') => `<div class="field"><label for="${id}">${label}</label><input class="input" id="${id}" type="${type}" value="${esc(val)}" placeholder="${esc(ph)}">${help ? `<div class="help">${help}</div>` : ''}</div>`;
-  const accel = a.member
-    ? `<div class="between"><div><b>已开启</b><div class="help" style="font-size:12px;color:var(--text-3);margin-top:4px">${a.expires ? (a.expires >= 4102444800 ? '终身有效' : '到期 ' + fmtDate(a.expires)) : ''}</div></div>
-         <div class="row"><button class="btn sm" data-act="openBuy">续费</button></div></div>
-       <div id="nodeBox">${nodesHtml()}</div>
-       <div class="field"><label>激活码（更新软件、重装系统、换电脑时用它恢复，请保存好）</label><div class="row"><input class="input mono" style="flex:1;font-size:12px" readonly value="${esc(a.token)}"><button class="btn sm" data-act="copyToken">复制</button></div></div>`
-    : `<div class="between"><div><b>未开启</b></div><button class="btn sm primary" data-act="openBuy">立即开通</button></div>
-       <div id="nodeBox">${nodesHtml()}</div>
-       <div class="field"><label for="st-code">激活码 / 令牌 / 订单号</label><div class="row"><input class="input mono" id="st-code" style="flex:1" placeholder="输入激活码、令牌或购买时的订单号"><button class="btn" data-act="activateFromSettings">激活</button></div>
-         <div class="help">以前买过但找不到激活码：填支付宝 / 微信账单详情里的订单号也能恢复，或者 <a href="#" data-act="modalRecover">用购买时填的邮箱找回</a>。</div></div>`;
   return `<div class="page" style="max-width:820px">
     <h1>设置</h1>
     <section class="card stack" style="gap:18px">
       <h2 style="font-size:17px">模型存放</h2>
       <div class="field"><label for="st-dir">模型目录</label><div class="row"><input class="input" id="st-dir" style="flex:1" value="${esc(s.models_dir)}"><button class="btn" data-act="pickDir">选择…</button></div><div class="help">放在剩余空间大的固态硬盘上，加载更快。已下载的模型不会自动搬家。</div></div>
-      <div class="field"><label for="st-imgdir">作品保存位置（画图 / 视频）</label><div class="row"><input class="input" id="st-imgdir" style="flex:1" value="${esc(s.images_dir || '')}" placeholder="${esc(S.imagesDirPath ? '默认：' + S.imagesDirPath : '默认：图片/LocModel')}"><button class="btn" data-act="pickImgDir">选择…</button></div><div class="help">留空用默认位置。生成后提示「保存图片失败：找不到指定的文件」时，换成一个普通文件夹（例如 D:\\LocModel作品）再保存设置。</div></div>
+      <div class="field"><label for="st-imgdir">作品保存位置（画图 / 视频）</label><div class="row"><input class="input" id="st-imgdir" style="flex:1" value="${esc(s.images_dir || '')}" placeholder="${esc(S.imagesDirPath ? '默认：' + S.imagesDirPath : '默认：图片/mymoxing')}"><button class="btn" data-act="pickImgDir">选择…</button></div><div class="help">留空用默认位置。生成后提示「保存图片失败：找不到指定的文件」时，换成一个普通文件夹（例如 D:\\mymoxing作品）再保存设置。</div></div>
     </section>
     <section class="card form">
       <h2 style="font-size:17px">界面</h2>
       <div class="field"><label for="st-lang">界面语言</label><div class="row" style="gap:12px;align-items:center">${typeof langSelectHtml === 'function' ? langSelectHtml() : ''}<span class="help" style="margin:0">切换后界面会重新加载</span></div></div>
       <div class="field"><label for="st-theme">外观</label>${typeof themeSelectHtml === 'function' ? themeSelectHtml() : ''}</div>
-      <div class="between" style="gap:16px"><div><b style="font-size:13.5px">开机自动启动</b><div class="help" style="margin-top:2px">开机后自动打开 LocModel（最小化到任务栏）。默认关闭，需要时再打开。</div></div>
+      <div class="between" style="gap:16px"><div><b style="font-size:13.5px">开机自动启动</b><div class="help" style="margin-top:2px">开机后自动打开 mymoxing（最小化到任务栏）。默认关闭，需要时再打开。</div></div>
         <button class="switch ${S.autostart ? 'on' : ''}" role="switch" aria-checked="${!!S.autostart}" aria-label="开机自动启动" data-act="toggleAutostart" ${S.autostart === undefined ? 'disabled' : ''}></button></div>
     </section>
     ${gpuSection()}
-    <section class="card form">
-      <h2 style="font-size:17px">高速下载服务</h2>
-      ${accel}
-    </section>
     <section class="card form">
       <h2 style="font-size:17px">推理引擎</h2>
       <div class="between"><div><b>${e ? `llama.cpp ${esc(e.tag)} · ${esc(e.variant)}` : '未安装'}</b><div class="help" style="font-size:12px;color:var(--text-3);margin-top:4px">${e ? esc(e.server_path) : '首次运行模型前需要安装'}</div></div>
@@ -1062,78 +949,36 @@ function pageSettings() {
     </section>
     <section class="card about">
       <div class="brand-mark lg" aria-hidden="true"><i class="c-gpu"></i><i class="c-ram"></i><i class="c-disk"></i></div>
-      <div style="flex:1;min-width:0"><b style="font-size:15px">LocModel</b><span class="muted mono" style="font-size:12px;margin-left:8px">${S.version ? 'v' + esc(S.version) : ''}</span>
+      <div style="flex:1;min-width:0"><b style="font-size:15px">mymoxing</b><span class="muted mono" style="font-size:12px;margin-left:8px">${S.version ? 'v' + esc(S.version) : ''}</span>
         <div class="help" style="font-size:12px;color:var(--text-3);margin-top:3px">本地大模型启动器 · 一键下载、自动适配硬件、离线对话</div></div>
-      <div class="row" style="gap:6px"><button class="btn sm" data-act="checkUpdateNow">检查更新</button><button class="btn sm" data-act="extLink" data-url="https://www.locmodel.com/">访问官网</button></div>
+      <div class="row" style="gap:6px"><button class="btn sm" data-act="extLink" data-url="https://example.com/">访问官网</button></div>
     </section>
     <details class="card"><summary>高级设置</summary><div class="form" style="margin-top:16px">
       ${f('st-hf', 'HuggingFace 令牌（可选）', s.hf_token, '下载需要同意协议的模型（如部分 Llama、Gemma 仓库）时才需要。', 'password', 'hf_...')}
       ${f('st-mirror', 'HuggingFace 镜像（可选）', s.custom_mirror, '从官方源下载时改走指定镜像站。留空 = 官方地址。', 'text', 'https://')}
       ${f('st-gh', 'GitHub 下载前缀（可选）', s.github_mirror, '从 GitHub 官方下载引擎时加的代理前缀。', 'text', 'https://ghfast.top/')}
-      <div class="field"><label for="st-lines">高速线路（每行一个，按顺序尝试）</label><textarea class="input mono" id="st-lines" rows="3" style="font-size:12px;resize:vertical">${esc((s.accel_lines || []).join('\n'))}</textarea></div>
-      ${f('st-account', '账号中心地址', s.account_base, '')}
     </div></details>
     ${typeof apisSection === 'function' ? apisSection() : ''}
     <div class="row"><button class="btn primary lg" data-act="saveSettings">保存设置</button><button class="btn" data-act="openAppDir">打开数据目录</button></div>
-    <div class="muted" style="font-size:12px;line-height:1.8">推理引擎：llama.cpp（MIT 协议）。模型和对话都只保存在你的电脑上，不会上传；软件只上报匿名的安装统计（版本、显卡型号），用来改进软件。官网 <a href="#" data-act="extLink" data-url="https://www.locmodel.com/">www.locmodel.com</a></div>
+    <div class="muted" style="font-size:12px;line-height:1.8">推理引擎：llama.cpp（MIT 协议）。模型和对话都只保存在你的电脑上，不会上传。官网 <a href="#" data-act="extLink" data-url="https://example.com/">example.com</a></div>
   </div>`;
 }
 
-// ------------------------------------------------------------------ 高速下载服务弹窗
+// ------------------------------------------------------------------ 弹窗
 function modalHtml() {
   const m = S.modal;
   if (!m) return '';
   let body;
-  if (m.step === 'ask' && m.stall) {
-    body = `<h2>官方源连接缓慢</h2>
-      <p>已经等了几秒，还没从官方源收到数据，可能是网络环境原因。是否使用高速下载服务？</p>
-      <p class="muted" style="font-size:13px">${esc(SLOW.sub)}</p>
-      <div class="row" style="justify-content:flex-end;margin-top:8px"><button class="btn" data-act="closeModal">继续等待</button><button class="btn primary" data-act="openBuy">开通高速下载</button></div>
-      <div style="margin-top:14px;font-size:12px"><a href="#" data-act="modalCode">已有激活码？</a></div>`;
-  } else if (m.step === 'ask' && m.slow) {
-    const fill = (t) => esc(t).replace(/\{speed\}/g, `<b>${fmtSpeed(m.slow.speed)}</b>`).replace(/\{time\}/g, `<b>${fmtMin(m.slow.remainMin)}</b>`);
-    body = `<h2>${esc(SLOW.title)}</h2>
-      <p>${fill(SLOW.text)}</p>
-      <p class="muted" style="font-size:13px">${fill(SLOW.sub)}</p>
-      <div class="row" style="justify-content:flex-end;margin-top:8px"><button class="btn" data-act="closeModal">继续当前下载</button><button class="btn primary" data-act="openBuy">开通高速下载</button></div>
-      <div style="margin-top:14px;font-size:12px"><a href="#" data-act="modalCode">已有激活码？</a></div>`;
-  } else if (m.step === 'ask') {
-    const search = m.kind === 'search';
-    body = `<h2>${m.expired ? '高速下载已到期' : '官方源下载失败'}</h2>
-      <p>${m.expired ? esc(m.reason || '续费后即可继续下载，已下载的部分会保留。') : '从官方源下载失败，是否使用高速下载服务？'}</p>
-      ${m.expired ? '' : `<p class="muted" style="font-size:13px">开启后，畅享高速、稳定的模型${search ? '搜索和' : ''}下载体验。<br>支持断点续传，主线路不可用时自动切换备用线路。</p>`}
-      <div class="row" style="justify-content:flex-end;margin-top:8px"><button class="btn" data-act="closeModal">取消</button><button class="btn primary" data-act="openBuy">${m.expired ? '续费' : '开通高速下载'}</button></div>
-      <div style="margin-top:14px;font-size:12px"><a href="#" data-act="modalCode">已有激活码？</a></div>`;
-  } else if (m.step === 'custom') {
+  if (m.step === 'custom') {
     body = m.html(m);
   } else if (m.step === 'chatcfg') {
     body = chatCfgHtml(m);
   } else if (m.step === 'vision') {
     body = visionHtml(m);
-  } else if (m.step === 'plans') {
-    body = plansHtml(m);
-  } else if (m.step === 'pay') {
-    body = payHtml(m);
-  } else if (m.step === 'code') {
-    body = `<h2>输入激活码</h2>
-      <p class="muted" style="font-size:13px">输入激活码、高速下载令牌，或者购买时的订单号（在支付宝 / 微信账单详情里能看到）。</p>
-      <form class="row" data-submit="modalActivate"><label class="sr" for="modalCode">激活码</label><input class="input mono" id="modalCode" style="flex:1" placeholder="激活码 / 令牌 / 订单号" autofocus><button class="btn primary" type="submit">激活</button></form>
-      ${m.error ? `<div style="color:var(--red-ink);font-size:13px;margin-top:10px">${esc(m.error)}</div>` : ''}
-      <div class="between" style="margin-top:14px"><a href="#" data-act="modalRecover" style="font-size:12.5px">找不到激活码？用购买邮箱找回</a><button class="btn" data-act="closeModal">取消</button></div>`;
-  } else if (m.step === 'recover') {
-    body = `<h2>用邮箱找回激活码</h2>
-      <p class="muted" style="font-size:13px">输入购买时填的邮箱，我们会把激活码重新发给你。收到后在「输入激活码」里粘贴即可。</p>
-      <form class="row" data-submit="modalRecover"><label class="sr" for="recoverEmail">邮箱</label><input class="input" id="recoverEmail" type="email" style="flex:1" placeholder="name@qq.com" value="${esc(m.email ?? S.settings?.buy_email ?? '')}" autofocus><button class="btn primary" type="submit" ${m.busy ? 'disabled' : ''}>${m.busy ? '正在发送…' : '发送'}</button></form>
-      ${m.error ? `<div style="color:var(--red-ink);font-size:13px;margin-top:10px">${esc(m.error)}</div>` : ''}
-      ${m.msg ? `<div style="font-size:13px;margin-top:10px">${esc(m.msg)}</div>` : ''}
-      <p class="muted" style="font-size:12px;margin-top:12px">购买时没填邮箱：可以填支付宝 / 微信账单里的订单号直接恢复，或者联系客服并提供订单号。</p>
-      <div class="between" style="margin-top:6px"><a href="#" data-act="modalCode" style="font-size:12.5px">输入激活码 / 订单号</a><button class="btn" data-act="closeModal">关闭</button></div>`;
   } else {
-    body = `<h2>高速下载已开通</h2><p>${m.retry ? (m.kind === 'search' ? '正在重新搜索…' : '正在继续下载…') : '现在可以满速下载模型了。'}</p>
-      <p class="muted" style="font-size:12.5px">激活码随时可以在「设置 → 高速下载服务」里查看和复制${m.email ? `，也已发送到 ${esc(m.email)}` : ''}。</p>`;
+    return '';
   }
-  const wide = m.step === 'plans' || m.step === 'pay' || m.step === 'chatcfg' || m.wide;
-  return `<div class="modal-bg" data-act="modalBg"><div class="modal${wide ? ' cashier' : ''}" role="dialog" aria-modal="true">${body}</div></div>`;
+  return `<div class="modal-bg" data-act="modalBg"><div class="modal${m.wide ? ' cashier' : ''}" role="dialog" aria-modal="true">${body}</div></div>`;
 }
 
 // ------------------------------------------------------------------ 对话设置：自定义系统提示词 + 模型参数
@@ -1222,164 +1067,7 @@ async function visionRestart() {
   }
 }
 
-// ------------------------------------------------------------------ 软件内收银台
-// 支付方式图标（src/icons/pay-*.svg），网银和 PayPal 会打开浏览器付款，名字后面加个小箭头提示
-const PAY_ICON = { alipay: 1, wxpay: 1, bank: 1, paypal: 1, usdt: 1 };
-const PAY_EXTERNAL = new Set(['bank', 'paypal']);
-// 按钮上用短名字（后台旧设置里可能还是「网银 / 银行卡」「USDT（TRC20）」）
-const payName = (x) => ({ bank: '网银', usdt: 'USDT' })[x.id] || x.name;
-const METHOD_HINT = { alipay: '支付宝扫码', wxpay: '微信扫码', bank: '网银', paypal: 'PayPal', usdt: 'USDT · TRC20' };
-
-function plansHtml(m) {
-  const head = `<h2>${m.expired ? '续费高速下载' : '开通高速下载'}</h2>
-    <p class="muted" style="font-size:13px;margin-bottom:14px">畅享高速、稳定的模型下载体验，支持断点续传，主线路不可用时自动切换备用线路。</p>`;
-  if (m.error && !m.plans) return `${head}<div class="pay-err">${esc(m.error)}</div><div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-act="closeModal">取消</button><button class="btn primary" data-act="openBuy">重试</button></div>`;
-  if (!m.plans) return `${head}<div class="pay-wait"><span class="spinner"></span>正在读取套餐…</div>`;
-  const plan = m.plans.find((p) => p.id === m.plan) || m.plans[0];
-  const plans = m.plans
-    .map((p) => `<button type="button" class="plan ${p.id === plan.id ? 'on' : ''}" data-act="pickPlan" data-id="${esc(p.id)}" aria-pressed="${p.id === plan.id}">
-        <span class="pn">${esc(p.name.replace(/^(加速通道|高速下载(服务)?)\s*·\s*/, ''))}</span><span class="pp">¥${esc(p.price)}</span>
-        ${p.tip ? `<span class="pt">${esc(p.tip)}</span>` : (p.days > 0 ? `<span class="pt quiet">约 ¥${(p.price / Math.max(1, p.days / 30.4)).toFixed(1)} / 月</span>` : `<span class="pt quiet">一次购买，永久使用</span>`)}</button>`)
-    .join('');
-  const methods = m.methods.length
-    ? m.methods.map((x) => `<button type="button" class="pm ${x.id === m.method ? 'on' : ''}" data-act="pickMethod" data-id="${esc(x.id)}" aria-pressed="${x.id === m.method}">${PAY_ICON[x.id] ? `<span class="pm-ico"><img src="icons/pay-${x.id}.svg" alt=""></span>` : ''}<span>${esc(payName(x))}</span>${PAY_EXTERNAL.has(x.id) ? '<svg class="pm-ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="在浏览器中打开"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>' : ''}</button>`).join('')
-    : '<div class="muted" style="font-size:13px">暂时没有可用的支付方式，请用激活码开通</div>';
-  return `${head}
-    <div class="plans" role="group" aria-label="套餐">${plans}</div>
-    <div class="pm-label">支付方式</div>
-    <div class="pms" role="group" aria-label="支付方式">${methods}</div>
-    <div class="pm-label"><label for="payEmail">接收激活码的邮箱（选填）</label></div>
-    <input class="input" id="payEmail" type="email" inputmode="email" autocomplete="email" placeholder="例如 name@qq.com" value="${esc(m.email ?? S.settings?.buy_email ?? '')}" style="width:100%">
-    <div class="muted" style="font-size:12px;margin-top:6px">付款成功后把激活码发到这个邮箱。更新软件、重装系统、换电脑时可以凭它恢复，不用重新购买。</div>
-    ${m.error ? `<div class="pay-err">${esc(m.error)}</div>` : ''}
-    <div class="between" style="margin-top:18px">
-      <a href="#" data-act="modalCode" style="font-size:12.5px">已有激活码？</a>
-      <div class="row"><button class="btn" data-act="closeModal">取消</button>
-      <button class="btn primary" data-act="createOrder" ${m.loading || !m.method ? 'disabled' : ''}>${m.loading ? '正在下单…' : `支付 ¥${esc(plan.price)}`}</button></div>
-    </div>`;
-}
-
-function payHtml(m) {
-  const o = m.order;
-  const back = `<div class="between" style="margin-top:16px"><a href="#" data-act="changeMethod" style="font-size:12.5px">换个支付方式</a><button class="btn" data-act="closeModal">稍后再说</button></div>`;
-  const waiting = `<div class="pay-wait"><span class="pulse live"></span>${m.expired ? '订单已过期' : '付款后自动开通，不用关闭这个窗口'}</div>`;
-  const price = o.currency === 'CNY' ? `¥${esc(o.money)}` : o.currency === 'USD' ? `$${esc(o.pay_amount)}<span class="muted" style="font-size:13px;font-weight:400"> ≈ ¥${esc(o.money)}</span>` : '';
-  if (m.expired) {
-    return `<h2>订单已过期</h2><p>请重新下单。如果你已经转账，请联系客服并提供订单号 ${esc(o.order)}。</p>
-      <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-act="closeModal">关闭</button><button class="btn primary" data-act="changeMethod">重新下单</button></div>`;
-  }
-  if (o.kind === 'qr') {
-    // 居中的收款码：顶部套餐和金额，中间带支付方式图标的二维码，一眼看出是支付宝还是微信
-    const app = o.method === 'wxpay' ? '微信' : o.method === 'alipay' ? '支付宝' : o.method_name;
-    const ico = PAY_ICON[o.method] ? `<img src="icons/pay-${esc(o.method)}.svg" alt="">` : '';
-    return `<div class="qr-pay m-${esc(o.method)}">
-        <div class="qp-plan">${esc(o.plan)}</div>
-        <div class="qp-price">${price}</div>
-        <div class="qp-method">${ico}<b>${esc(app)}扫码支付</b></div>
-        <div class="qp-box">${m.qrSvg || ''}${ico ? `<span class="qp-logo">${ico}</span>` : ''}</div>
-        <div class="qp-tip">打开<b>${esc(app)}</b>「扫一扫」付款</div>
-        <div class="qp-wait"><span class="qp-spin"></span>等待付款…<span id="payLeft"></span></div>
-        <div class="qp-no">订单号 ${esc(o.order)}</div>
-      </div>${back}`;
-  }
-  if (o.kind === 'usdt') {
-    return `<h2 class="row" style="gap:8px"><img src="icons/pay-usdt.svg" alt="" style="width:24px;height:24px">USDT 支付</h2>
-      <div class="qr-wrap"><div class="qr">${m.qrSvg || ''}</div>
-        <div class="qr-side">
-          <span class="muted">请转账这个准确金额</span>
-          <div class="usdt-amt"><b>${esc(o.pay_amount)}</b> USDT <button class="btn sm" data-act="copyText" data-text="${esc(o.pay_amount)}">复制</button></div>
-          <span class="muted">收款地址（${esc(o.network)} 网络）</span>
-          <div class="usdt-addr"><code>${esc(o.address)}</code><button class="btn sm" data-act="copyText" data-text="${esc(o.address)}">复制</button></div>
-          <span class="muted" id="usdtLeft"></span>
-        </div></div>
-      <div class="pay-note"><b>到账金额</b>要和上面完全一致（包括小数），系统靠金额认出你的订单。从交易所提币时，手续费通常会从提币金额里扣掉（比如提 ${esc(o.pay_amount)}，实际只到账少几 USDT），请把手续费加在提币金额上，保证到账正好是这个数。只支持 TRC20 网络，转错网络无法找回。到账后一般 1–3 分钟自动开通。</div>
-      ${waiting}${back}`;
-  }
-  return `<h2>${esc(o.method_name)} ${price}</h2>
-    <p>已在你的浏览器里打开 ${esc(o.method_name)} 付款页面，在浏览器里登录并完成付款即可。付款成功后回到这里，会自动开通。</p>
-    <p class="muted" style="font-size:13px">${esc(o.plan)} · 订单号 ${esc(o.order)}</p>
-    ${waiting}
-    <div class="row" style="margin-top:10px"><button class="btn sm" data-act="reopenPay">浏览器没打开？再打开一次</button><button class="btn sm" data-act="copyText" data-text="${esc(o.url || '')}">复制付款链接</button></div>${back}`;
-}
-
-async function loadPlans() {
-  const m = S.modal;
-  try {
-    const r = await invoke('accel_plans');
-    m.plans = r.plans || [];
-    m.methods = r.methods || [];
-    m.plan = m.plan || (m.plans[0] && m.plans[0].id);
-    m.method = m.method || (m.methods[0] && m.methods[0].id);
-    m.error = '';
-  } catch (e) {
-    m.error = String(e);
-  }
-  if (S.modal === m) renderModal();
-}
-
-let usdtTimer = null;
-function startPayPoll() {
-  stopPoll();
-  const m = S.modal;
-  const t0 = Date.now();
-  const order = m.order.order;
-  let polling = false;
-  pollTimer = setInterval(async () => {
-    if (S.modal !== m || Date.now() - t0 > 30 * 60 * 1000) return stopPoll();
-    if (polling) return;
-    polling = true;
-    try {
-      const r = await invoke('accel_order', { order });
-      if (S.modal !== m || m.step !== 'pay' || m.order.order !== order) return;
-      if (r.status === 'paid' && r.accel?.member) await accelDone(r.accel);
-      else if (r.status === 'expired') {
-        m.expired = true;
-        stopPoll();
-        renderModal();
-      }
-    } catch {} finally { polling = false; }
-  }, 2500);
-  if (m.order.expires_at && (m.order.kind === 'usdt' || m.order.kind === 'qr')) {
-    const tick = () => {
-      const left = m.order.expires_at - Math.floor(Date.now() / 1000);
-      const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
-      const el = document.getElementById('usdtLeft');
-      if (el) el.textContent = left > 0 ? `请在 ${Math.floor(left / 60)} 分 ${String(left % 60).padStart(2, '0')} 秒内转账` : '订单已过期';
-      const el2 = document.getElementById('payLeft');
-      if (el2) el2.textContent = left > 0 ? ` · ${mmss} 内有效` : ' · 已过期';
-    };
-    tick();
-    usdtTimer = setInterval(tick, 1000);
-  }
-}
-
-// 开通高速下载服务后重新执行搜索
-async function searchAgain(q) {
-  S.search = { ...S.search, q, loading: true, hits: null, repo: null, needAccel: false, note: '' };
-  render();
-  try {
-    S.search.hits = await call('search_hf', { query: q });
-  } catch {
-    S.search.hits = [];
-  }
-  S.search.loading = false;
-  render();
-}
-
-let pollTimer = null;
-function stopPoll() {
-  clearInterval(pollTimer);
-  pollTimer = null;
-  clearInterval(usdtTimer);
-  usdtTimer = null;
-}
-function openModal(opts) {
-  S.modal = { step: 'ask', ...opts };
-  renderModal();
-}
 function closeModal() {
-  stopPoll();
-  if (S.modal?.step === 'pay') invoke('close_pay_window').catch(() => {});
   S.modal = null;
   renderModal();
 }
@@ -1392,25 +1080,6 @@ function renderModal() {
   }
   host.innerHTML = modalHtml();
   host.querySelector('input')?.focus();
-}
-async function accelDone(status) {
-  if (!status?.member) throw new Error('账号中心尚未确认开通');
-  const modal = S.modal;
-  stopPoll();
-  S.accel = status;
-  S.settings = await invoke('get_settings');
-  if (S.modal !== modal) return;
-  const retry = modal?.retry;
-  if (modal) {
-    S.modal.step = 'done';
-    renderModal();
-  }
-  render();
-  setTimeout(() => {
-    if (S.modal !== modal) return;
-    closeModal();
-    if (retry) retry();
-  }, 2500);
 }
 // ------------------------------------------------------------------ 渲染
 function renderSide() {
@@ -1457,8 +1126,6 @@ function render() {
 function go(page) {
   S.page = page;
   render();
-  // 打开设置页时自动测一次各下载服务器的延迟
-  if (page === 'settings' && !S.serverPings && !S.lineTesting && (S.accel?.nodes || []).length) runPingTest();
   if (page === 'models') {
     if (!S.catalog) loadCatalog();
     if (!S.local) loadLocal();
@@ -1549,25 +1216,17 @@ const actions = {
   download: async (d) => {
     const id = `${d.repo}:${d.quant}`;
     S.downloads[id] = { id, status: 'downloading', done: 0, total: 0, speed: 0, file_index: 0, file_count: 1, message: '' };
-    S.dlArgs[id] = d;
-    S.dlRestart[id] = () => actions.download(d);
-    delete S.stall[id];
     delete S.dlBase[id];
     render();
     try {
-      const job = call('download_model', { repo: d.repo, quant: d.quant, vision: d.vision === '1' });
-      S.dlJobs[id] = job;
-      await job;
+      await call('download_model', { repo: d.repo, quant: d.quant, vision: d.vision === '1' });
       toast('下载完成');
       delete S.downloads[id];
       await refreshAfterDownload();
     } catch (e) {
       const msg = String(e);
       delete S.downloads[id];
-      const retry = () => actions.download(d);
-      if (msg.startsWith('NEED_ACCEL|')) needAccelModal({ retry });
-      else if (msg.startsWith('MEMBER_EXPIRED|')) openModal({ retry, expired: true, reason: msg.split('|')[1] });
-      else S.downloads[id] = { id, status: 'error', message: msg, done: 0, total: 0, speed: 0, file_index: 0, file_count: 0 };
+      S.downloads[id] = { id, status: 'error', message: msg, done: 0, total: 0, speed: 0, file_index: 0, file_count: 0 };
       render();
     }
   },
@@ -1624,12 +1283,10 @@ const actions = {
       S.search.quants = await call('repo_quants', { repo: d.repo });
     } catch (e) {
       S.search.quants = [];
-      if (String(e).startsWith('NEED_ACCEL|')) openModal({ kind: 'search', retry: () => actions.openRepo(d) });
     }
     S.search.qLoading = false;
     render();
   },
-  searchAccel: () => openModal({ kind: 'search', retry: () => searchAgain(S.search.q) }),
   searchBack: () => {
     S.search.repo = null;
     render();
@@ -1950,14 +1607,8 @@ const actions = {
       S.local = null;
       await visionRestart();
     } catch (e) {
-      const msg = typeof e === 'string' ? e : String(e);
-      if (msg.startsWith('NEED_ACCEL') || msg.startsWith('MEMBER_EXPIRED')) {
-        const back = { ...m, busy: false, error: '' };
-        openModal({ expired: msg.startsWith('MEMBER_EXPIRED'), reason: msg.split('|')[1], retry: () => { S.modal = back; actions.visionFetch(); } });
-        return;
-      }
       m.busy = false;
-      m.error = msg.replace(/^NO_MMPROJ\|/, '');
+      m.error = String(e).replace(/^NO_MMPROJ\|/, '');
       renderModal();
     }
   },
@@ -1978,105 +1629,7 @@ const actions = {
     }
   },
   modalBg: (d, el, ev) => {
-    if (ev.target === el && S.modal?.step !== 'pay') closeModal();
-  },
-  // 打开软件内收银台（弹窗里的「开通高速下载」、设置页的「续费 / 了解」）
-  openBuy: () => {
-    stopPoll();
-    S.modal = { ...(S.modal || {}), step: 'plans', plans: null, methods: null, error: '', loading: false, expired: S.modal?.expired };
-    renderModal();
-    loadPlans();
-  },
-  pickPlan: (d) => {
-    S.modal.plan = d.id;
-    renderModal();
-  },
-  pickMethod: (d) => {
-    S.modal.method = d.id;
-    renderModal();
-  },
-  createOrder: async () => {
-    const m = S.modal;
-    if (!m || m.step !== 'plans' || m.loading || !m.plan || !m.method) return;
-    m.email = ($('#payEmail')?.value || '').trim();
-    if (m.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m.email)) {
-      m.error = '邮箱格式不正确（可以不填）';
-      renderModal();
-      return;
-    }
-    m.loading = true;
-    m.error = '';
-    renderModal();
-    try {
-      const o = await invoke('accel_create', { plan: m.plan, method: m.method, email: m.email });
-      if (S.modal !== m) return;
-      m.order = o;
-      m.qrSvg = o.qr ? await invoke('make_qr', { text: o.qr }) : '';
-      if (S.modal !== m) return;
-      m.step = 'pay';
-      m.expired = false;
-      // 网银、PayPal 这类要登录账户的支付方式：用系统浏览器打开（用户的浏览器里一般保存着账号密码），软件这边继续等待到账
-      renderModal();
-      startPayPoll();
-      if (o.kind === 'web') await invoke('open_url', { url: o.url }).catch(e => toast(String(e)));
-    } catch (e) {
-      m.error = String(e);
-      renderModal();
-    }
-    m.loading = false;
-    if (m.step === 'plans') renderModal();
-  },
-  changeMethod: () => {
-    stopPoll();
-    invoke('close_pay_window').catch(() => {});
-    S.modal.step = 'plans';
-    S.modal.expired = false;
-    S.modal.order = null;
-    renderModal();
-  },
-  reopenPay: () => S.modal?.order?.url && invoke('open_url', { url: S.modal.order.url }),
-  copyText: (d) => {
-    navigator.clipboard.writeText(d.text);
-    toast('已复制');
-  },
-  modalRecover: () => {
-    S.modal = { ...(S.modal || {}), step: 'recover', error: '', msg: '', busy: false };
-    renderModal();
-  },
-  modalCode: () => {
-    S.modal = { ...(S.modal || {}), step: 'code', error: '' };
-    renderModal();
-  },
-  activateFromSettings: async () => {
-    const code = $('#st-code').value.trim();
-    if (!code) return;
-    try {
-      S.accel = await invoke('activate_code', { code });
-      S.settings = await invoke('get_settings');
-      toast('高速下载已开通');
-      render();
-    } catch (e) {
-      toast(String(e), 4000);
-    }
-  },
-  copyToken: () => {
-    navigator.clipboard.writeText(S.accel.token);
-    toast('令牌已复制，在新电脑的「设置 → 高速下载」里输入即可');
-  },
-  testLines: () => runPingTest(),
-  useServer: async (d) => {
-    // 手动选节点是会员功能：免费用户（国内外都一样）直接弹出开通界面
-    if (!S.accel?.member) {
-      toast('手动选择下载服务器需要开通高速下载服务');
-      return actions.openBuy();
-    }
-    S.accel = await call('set_preferred_line', { url: d.url, ip: d.ip });
-    refreshNodes();
-    toast('已切换，之后的下载走这台服务器');
-  },
-  autoServer: async () => {
-    S.accel = await call('set_preferred_line', { url: '', ip: '' });
-    refreshNodes();
+    if (ev.target === el) closeModal();
   },
   extLink: (d, el, ev) => {
     ev.preventDefault();
@@ -2103,24 +1656,13 @@ const actions = {
     const s = { ...S.settings };
     s.models_dir = $('#st-dir').value.trim();
     s.custom_mirror = $('#st-mirror').value.trim();
-    s.accel_lines = $('#st-lines').value.split(/\s+/).map((x) => x.trim()).filter(Boolean);
-    s.account_base = $('#st-account').value.trim();
     s.hf_token = $('#st-hf').value.trim();
     s.github_mirror = $('#st-gh').value.trim();
     s.port = Math.max(1024, Math.min(65535, parseInt($('#st-port').value, 10) || 8686));
     s.images_dir = ($('#st-imgdir')?.value || '').trim();
     const gm = parseFloat($('#st-gm')?.value || '0') || 0;
     s.gpu_override = gm > 0 ? { vendor: $('#st-gv').value, name: $('#st-gn').value.trim(), vram_gb: gm } : null;
-    const accountChanged = s.account_base !== S.settings.account_base;
     S.settings = await call('save_settings', { settings: s });
-    if (accountChanged) {
-      S.accel = await invoke('accel_status');
-      S.newVer = S.update = null;
-      const updateButton = document.getElementById('updSide');
-      if (updateButton) updateButton.hidden = true;
-      refreshMembership();
-      loadClientConfig();
-    }
     // 指定的作品文件夹写不进去时，软件会自动改用能写的位置，告诉用户实际存在哪
     let warn = '';
     try {
@@ -2187,36 +1729,10 @@ document.addEventListener('submit', async (ev) => {
   if (!f) return;
   ev.preventDefault();
   if (f.dataset.submit === 'send') sendMessage();
-  if (f.dataset.submit === 'modalActivate') {
-    const code = $('#modalCode').value.trim();
-    if (!code) return;
-    try {
-      const st = await invoke('activate_code', { code });
-      accelDone(st);
-    } catch (e) {
-      S.modal.error = String(e);
-      renderModal();
-    }
-  }
-  if (f.dataset.submit === 'modalRecover') {
-    const m = S.modal;
-    m.email = $('#recoverEmail').value.trim();
-    if (!m.email) return;
-    m.busy = true;
-    m.error = m.msg = '';
-    renderModal();
-    try {
-      m.msg = await invoke('accel_recover', { email: m.email });
-    } catch (e) {
-      m.error = String(e);
-    }
-    m.busy = false;
-    renderModal();
-  }
   if (f.dataset.submit === 'search') {
     const q = $('#sq').value.trim();
     if (!q) return;
-    S.search = { ...S.search, q, loading: true, hits: null, repo: null, needAccel: false, note: '' };
+    S.search = { ...S.search, q, loading: true, hits: null, repo: null, note: '' };
     render();
     try {
       S.search.hits = await call('search_hf', { query: q });
@@ -2224,11 +1740,8 @@ document.addEventListener('submit', async (ev) => {
       S.search.hits = [];
       // 粘贴的模型还没有 GGUF 版本：在结果区说明原因
       if (String(e).startsWith('NO_GGUF|')) S.search.note = String(e).slice(8);
-      // 连不上 HuggingFace：提示开通高速下载，开通后自动重新搜索
-      if (String(e).startsWith('NEED_ACCEL|')) {
-        S.search.needAccel = true;
-        openModal({ kind: 'search', retry: () => searchAgain(q) });
-      }
+      // 连不上模型源：提示去设置里换镜像或检查网络
+      else S.search.note = '无法连接模型源，请在设置里配置 HuggingFace 镜像，或检查网络后重试。';
     }
     S.search.loading = false;
     render();
@@ -2276,124 +1789,6 @@ document.addEventListener('keydown', (ev) => {
 });
 
 // ------------------------------------------------------------------ 事件
-// ------------------------------------------------------------------ 下载慢时推荐高速下载服务
-// 不管国内还是海外：没开高速下载服务、直连下载持续很慢、剩余时间还很长时，弹一次窗推荐开通；
-// 开通后自动停掉直连、改走高速线路接着下（已下载的部分保留）
-// 下面是默认值；软件启动时会从后台取最新的规则覆盖（后台「设置 → 下载慢时推荐高速下载服务」）
-const SLOW = {
-  // warmup：收到数据后多久判断；window：按最近几秒的平均速度算
-  enabled: true, warmup: 3, window: 3, speed: 3 * 1024 * 1024, remainMin: 15, quietHours: 12,
-  title: '下载速度较慢',
-  text: '当前下载速度约 {speed}，预计还要 {time}。是否使用高速下载服务？',
-  sub: '高速下载服务使用专用服务器多线程下载，速度更快。已下载的部分会保留，开通后自动接着下载。',
-};
-function applySlowConfig(c) {
-  if (!c) return;
-  if (typeof c.enabled === 'boolean') SLOW.enabled = c.enabled;
-  if (c.speed_kb > 0) SLOW.speed = c.speed_kb * 1024;
-  if (c.remain_min >= 0) SLOW.remainMin = c.remain_min;
-  if (c.warmup_s >= 2) SLOW.warmup = c.warmup_s;
-  if (c.quiet_hours >= 0) SLOW.quietHours = c.quiet_hours;
-  for (const k of ['title', 'text', 'sub']) if (typeof c[k] === 'string' && c[k].trim()) SLOW[k] = c[k];
-}
-try { applySlowConfig(JSON.parse(localStorage.getItem('slowConfig') || 'null')); } catch {}
-function refreshMembership() {
-  const initialAccount = S.accel;
-  invoke('refresh_membership').then(st => {
-    // A more recent payment or activation can complete while the startup request is pending.
-    if (S.accel.device_id !== initialAccount.device_id || S.accel.token !== initialAccount.token || S.accel.expires !== initialAccount.expires) return;
-    S.accel = { ...S.accel, member: st.member, token: st.token, expires: st.expires };
-    render();
-    if (st.member && !initialAccount.member) toast('已恢复你购买的高速下载服务');
-  }).catch(() => {});
-}
-async function loadClientConfig() {
-  const device = S.accel.device_id;
-  try {
-    const j = await invoke('client_config');
-    if (device !== S.accel.device_id) return;
-    if (j && j.slow) {
-      applySlowConfig(j.slow);
-      try { localStorage.setItem('slowConfig', JSON.stringify(j.slow)); } catch {}
-    }
-    if (j && j.hf_mirror) invoke('set_hf_mirror', { mode: j.hf_mirror }).catch(() => {});
-    if (j && Array.isArray(j.nodes)) {
-      const account = await invoke('accel_status');
-      if (device !== S.accel.device_id) return;
-      S.accel = { ...S.accel, lines: account.lines, nodes: account.nodes };
-      refreshNodes();
-    }
-    // 有新版本：问用户要不要更新（等几秒，别和启动时的其他提示挤在一起）
-    if (j && j.update && typeof checkUpdate === 'function') setTimeout(() => { if (device === S.accel.device_id) checkUpdate(j.update); }, 4000);
-  } catch {}
-}
-function watchSlow(p) {
-  if (!SLOW.enabled || p.status !== 'downloading' || S.accel?.member || !p.total || /高速/.test(p.route || '')) return;
-  if (S.stall[p.id]?.asked) return;
-  const w = (S.slow[p.id] ||= { t0: Date.now(), samples: [], asked: false });
-  const now = Date.now();
-  w.samples.push([now, p.done]);
-  while (w.samples.length > 2 && now - w.samples[0][0] > SLOW.window * 1000) w.samples.shift();
-  if (w.asked || now - w.t0 < SLOW.warmup * 1000 || S.modal) return;
-  const [t1, d1] = w.samples[0];
-  // 至少攒 2 秒的数据再算速度
-  if (now - t1 < 2000) return;
-  const speed = (p.done - d1) / ((now - t1) / 1000);
-  const remainMin = (p.total - p.done) / Math.max(speed, 1) / 60;
-  if (speed >= SLOW.speed || (SLOW.remainMin > 0 && remainMin < SLOW.remainMin)) return;
-  let last = 0;
-  try { last = +localStorage.getItem('slowAskAt') || 0; } catch {}
-  if (now - last < SLOW.quietHours * 3600 * 1000) return;
-  w.asked = true;
-  try { localStorage.setItem('slowAskAt', String(now)); } catch {}
-  openModal({ slow: { speed, remainMin }, retry: switchToAccel(p.id) });
-}
-// 开通成功后：停掉直连，改走高速线路接着下（已下载的部分保留）
-function switchToAccel(id) {
-  return async () => {
-    const again = S.dlRestart[id];
-    if (!again) return;
-    await call('cancel_download', { id }).catch(() => {});
-    await (S.dlJobs[id] || Promise.resolve()).catch(() => {});
-    toast('已切换到高速下载，接着刚才的进度继续下载');
-    again();
-  };
-}
-// 连不上 / 下不动：点下载后 5 秒还没收到数据（或者收到一点就卡住），马上提示开通高速下载。
-// 不会停掉当前下载：用户点「继续等待」就接着等
-const STALL_MS = 5000;
-function watchStall() {
-  if (!SLOW.enabled || S.accel?.member) return;
-  const now = Date.now();
-  for (const [id, p] of Object.entries(S.downloads)) {
-    if (p.status !== 'downloading' || /高速/.test(p.route || '') || !S.dlRestart[id]) continue;
-    const w = (S.stall[id] ||= { d0: p.done, last: p.done, lastT: now, asked: false });
-    if (p.done !== w.last) {
-      w.last = p.done;
-      w.lastT = now;
-    }
-    if (w.asked || S.modal || now - w.lastT < STALL_MS || p.done - w.d0 > 256 * 1024) continue;
-    w.asked = true;
-    openModal({ stall: true, retry: switchToAccel(id) });
-  }
-}
-setInterval(watchStall, 1000);
-// 下载失败、需要开通高速下载：如果用户已经在开通窗口里（选套餐、付款中），只换掉开通后要做的事，别把窗口重置
-function needAccelModal(o) {
-  const m = S.modal;
-  if (m && ['ask', 'plans', 'pay', 'code'].includes(m.step) && !m.expired) {
-    m.retry = o.retry;
-    if (m.step === 'ask' && (m.stall || m.slow)) {
-      delete m.stall;
-      delete m.slow;
-      renderModal();
-    }
-    return;
-  }
-  openModal(o);
-}
-const fmtMin = (m) => (m >= 120 ? `${Math.round(m / 60)} 小时` : m >= 60 ? `${Math.floor(m / 60)} 小时 ${Math.round(m % 60)} 分钟` : `${Math.round(m)} 分钟`);
-
 listen('download-progress', (e) => {
   const p = e.payload;
   if (p.status === 'reset') {
@@ -2401,7 +1796,6 @@ listen('download-progress', (e) => {
     return;
   }
   S.downloads[p.id] = p;
-  watchSlow(p);
   document.querySelectorAll(`[data-dl="${CSS.escape(p.id)}"]`).forEach((el) => {
     if (p.status === 'downloading') el.innerHTML = dlHtml(p);
   });
@@ -2419,16 +1813,6 @@ listen('server-log', (e) => {
     el.insertAdjacentHTML('beforeend', (el.textContent ? '\n' : '') + logLine(e.payload));
     el.scrollTop = el.scrollHeight;
   }
-});
-// 启动时按设备号自动恢复了已购买的高速下载
-listen('accel-status', (e) => {
-  S.accel = e.payload;
-  invoke('get_settings').then((s) => (S.settings = s)).catch(() => {});
-  render();
-  toast('已恢复你购买的高速下载服务');
-});
-listen('net-status', (e) => {
-  S.net = e.payload;
 });
 listen('server-status', (e) => {
   S.server = e.payload;
@@ -2540,11 +1924,8 @@ setInterval(async () => {
     S.settings = await invoke('get_settings');
     try { S.version = await window.__TAURI__.app.getVersion(); } catch {}
     S.server = await invoke('server_status');
-    S.accel = await invoke('accel_status');
   } catch {}
   renderSide();
-  refreshMembership();
-  loadClientConfig();
   await loadOverview(false).catch(() => {});
   loadLocal().catch(() => {});
 })();

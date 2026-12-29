@@ -10,7 +10,7 @@ fn get(url: Url) -> Result<(String, String), String> {
     }
     let response = Client::builder()
         .timeout(Duration::from_secs(25))
-        .user_agent("Mozilla/5.0 (compatible; LocModel/3.1)")
+        .user_agent("Mozilla/5.0 (compatible; mymoxing/3.1)")
         .build()
         .map_err(err)?
         .get(url)

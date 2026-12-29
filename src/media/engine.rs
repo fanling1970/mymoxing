@@ -307,7 +307,7 @@ fn generate(
         return Err("引擎没有返回作品".into());
     }
     let mut saved = vec![];
-    let prefix = format!("LocModel_{}_", ms());
+    let prefix = format!("mymoxing_{}_", ms());
     let outcome = (|| {
         for (i, item) in entries.iter().enumerate() {
             let data = decode(item["b64_json"].as_str().ok_or("作品数据缺失")?)?;

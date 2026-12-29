@@ -2642,7 +2642,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "locmodel"
+name = "mymoxing"
 version = "3.1.0"
 dependencies = [
  "auto-launch",
@@ -2655,7 +2655,6 @@ dependencies = [
  "open",
  "pdf-extract",
  "plist",
- "qrcode",
  "quick-xml 0.38.4",
  "reqwest 0.12.28",
  "rfd",
@@ -2669,7 +2668,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tempfile",
- "tiny_http",
  "tokio",
  "zip",
 ]

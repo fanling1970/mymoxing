@@ -203,8 +203,6 @@ fn transfer(
                 .map_err(|e| e.to_string())?;
             if let Some(tag) = routes::strong_etag(&response) {
                 fs::write(&validator, tag).map_err(|e| e.to_string())?;
-            } else if route == "高速下载" {
-                fs::write(&validator, "").map_err(|e| e.to_string())?;
             } else if validator.exists() {
                 fs::remove_file(&validator).map_err(|e| e.to_string())?;
             }
@@ -478,13 +476,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a Hugging Face endpoint; optionally set LOCMODEL_TEST_MIRROR"]
+    #[ignore = "requires a Hugging Face endpoint; optionally set MYMOXING_TEST_MIRROR"]
     fn public_repository_download_and_import() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::new(tmp.path().join("data")).unwrap();
         ctx.write(
             "settings",
-            &json!({"custom_mirror":std::env::var("LOCMODEL_TEST_MIRROR").unwrap_or_default()}),
+            &json!({"custom_mirror":std::env::var("MYMOXING_TEST_MIRROR").unwrap_or_default()}),
         )
         .unwrap();
         let h = Hub::new(&ctx).unwrap();

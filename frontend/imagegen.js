@@ -1,4 +1,4 @@
-// LocModel —— 画图 / 生成视频：stable-diffusion.cpp 本地生成
+// mymoxing —— 画图 / 生成视频：stable-diffusion.cpp 本地生成
 // 页面：「画图」「视频」（输入提示词生成 + 历史作品）；「模型 → 画图 / 视频模型」（按显卡推荐、下载）
 
 S.img = {
@@ -508,14 +508,10 @@ Object.assign(actions, {
   downloadImageModel: async (d) => {
     const id = `img:${d.id}:${d.q}`;
     S.downloads[id] = { id, status: 'downloading', done: 0, total: 0, speed: 0, file_index: 0, file_count: 1, message: '' };
-    S.dlRestart[id] = () => actions.downloadImageModel(d);
-    delete S.stall[id];
     delete S.dlBase[id];
     render();
     try {
-      const job = call('download_image_model', { id: d.id, quant: d.q });
-      S.dlJobs[id] = job;
-      await job;
+      await call('download_image_model', { id: d.id, quant: d.q });
       delete S.downloads[id];
       toast('模型下载完成');
       S.img.catalog = null;
@@ -523,10 +519,7 @@ Object.assign(actions, {
     } catch (e) {
       const msg = String(e);
       delete S.downloads[id];
-      const retry = () => actions.downloadImageModel(d);
-      if (msg.startsWith('NEED_ACCEL|')) needAccelModal({ retry });
-      else if (msg.startsWith('MEMBER_EXPIRED|')) openModal({ retry, expired: true, reason: msg.split('|')[1] });
-      else S.downloads[id] = { id, status: 'error', message: msg, done: 0, total: 0, speed: 0, file_index: 0, file_count: 0 };
+      S.downloads[id] = { id, status: 'error', message: msg, done: 0, total: 0, speed: 0, file_index: 0, file_count: 0 };
       render();
     }
   },

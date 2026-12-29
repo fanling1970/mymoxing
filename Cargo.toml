@@ -1,5 +1,5 @@
 [package]
-name = "locmodel"
+name = "mymoxing"
 version = "3.1.0"
 edition = "2021"
 
@@ -28,7 +28,6 @@ shell-words = "1"
 flate2 = "1"
 tar = "0.4"
 auto-launch = "0.5"
-qrcode = {version="0.14", default-features=false, features= ["svg"] }
 
 [[test]]
 name = "desktop"
@@ -38,6 +37,3 @@ harness = false
 objc2-metal = {version="0.2.2",default-features=false,features= ["MTLDevice", "std"] }
 objc2 = "0.5"
 plist = "1"
-
-[dev-dependencies]
-tiny_http = "0.12"

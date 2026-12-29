@@ -2,7 +2,6 @@ mod gguf;
 mod hub;
 pub(crate) mod routes;
 use crate::{Ctx, Reply};
-pub(crate) use routes::ping_servers;
 use serde_json::{json, Value};
 use std::{
     fs,

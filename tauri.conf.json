@@ -1,7 +1,8 @@
 {
-  "productName": "LocModel",
+  "productName": "mymoxing",
+  "mainBinaryName": "mymoxing",
   "version": "3.1.0",
-  "identifier": "local.locmodel.reconstruction",
+  "identifier": "local.mymoxing",
   "build": {
     "frontendDist": "frontend"
   },
@@ -10,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "LocModel · 本地重建版",
+        "title": "mymoxing",
         "width": 1180,
         "height": 780
       }

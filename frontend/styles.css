@@ -44,7 +44,7 @@
   --red-ink: #A3352B;
   --red-soft: #F7E6E3;
 
-  /* 只有品牌字 LocModel 用衬线；中文不用宋体（Windows 上的宋体粗体显得廉价） */
+  /* 只有品牌字 mymoxing 用衬线；中文不用宋体（Windows 上的宋体粗体显得廉价） */
   --serif: Georgia, 'Times New Roman', serif;
   --sans: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
   --mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
@@ -403,7 +403,7 @@ details summary { cursor: pointer; font-size: 13px; color: var(--text-2); }
 ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 5px; border: 2px solid var(--bg); }
 ::-webkit-scrollbar-track { background: transparent; }
 
-/* 加速通道弹窗 */
+/* 弹窗 */
 .modal-bg { position: fixed; inset: 0; z-index: 60; background: rgba(20,20,19,.38); display: flex; align-items: center; justify-content: center; padding: 24px; }
 .modal { max-height: calc(100vh - 40px); overflow-y: auto; width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 26px 28px; box-shadow: 0 18px 50px rgba(20,20,19,.18); }
 .modal h2 { font-size: 20px; margin-bottom: 10px; }
@@ -586,55 +586,10 @@ details.card summary { font-size: 15px; font-weight: 600; color: var(--text); }
 .dropmask div { border: 2px dashed var(--clay); border-radius: 18px; padding: 40px 56px; font-size: 16px; font-weight: 600; color: var(--clay-ink); background: var(--card); }
 body.dragging .dropmask { display: flex; }
 
-/* ================================================================ 软件内收银台 */
+/* ================================================================ 弹窗 */
 .modal.cashier { max-width: 560px; }
-.plans { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.plan { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 12px 14px; border: 1.5px solid var(--line-2); border-radius: 12px; background: var(--card); text-align: left; }
-.plan:hover { border-color: var(--clay-line); }
-.plan.on { border-color: var(--clay); background: var(--clay-faint); box-shadow: 0 0 0 3px rgba(217, 119, 87, .12); }
-.plan .pn { font-size: 13px; color: var(--text-2); }
-.plan .pp { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
-.plan .pt { font-size: 11.5px; color: var(--clay-ink); font-weight: 600; }
-.plan .pt.quiet { color: var(--text-3); font-weight: 400; }
-.pm-label { margin: 18px 0 8px; font-size: 12.5px; color: var(--text-3); }
-/* 第一行 4 个（支付宝、微信、网银、PayPal），USDT 单独在第二行 */
-.pms { display: grid; grid-template-columns: repeat(4, max-content); justify-content: start; gap: 8px; }
-.pm { display: inline-flex; align-items: center; gap: 7px; height: 40px; padding: 0 13px 0 11px; border: 1.5px solid var(--line-2); border-radius: 10px; background: var(--card); font-size: 14px; color: var(--text); cursor: pointer; transition: border-color .15s, box-shadow .15s; }
-.pm:hover { border-color: var(--line-2); }
-.pm.on { border-color: var(--clay); color: var(--text); font-weight: 600; background: var(--clay-faint); box-shadow: 0 0 0 2px var(--clay-line); }
-/* 图标统一放进 24×24 的格子里，宽的（银联）按高度缩放、不超过 38px，保证视觉大小一致 */
-.pm-ico { display: inline-flex; align-items: center; justify-content: center; min-width: 21px; height: 21px; }
-.pm-ico img { height: 20px; width: auto; max-width: 33px; display: block; }
-.pm-ext { width: 12px; height: 12px; color: var(--text-3); margin-left: -2px; }
 .pay-err { margin-top: 12px; font-size: 13px; color: var(--red-ink); background: var(--red-soft); border-radius: 8px; padding: 8px 12px; }
-.pay-wait { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-3); margin-top: 10px; }
-/* 扫码支付：居中布局，二维码边框用对应支付方式的品牌色，中间叠支付方式图标 */
-.qr-pay { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 2px 0 4px; --brand: #1677FF; }
-.qr-pay.m-wxpay { --brand: #07C160; }
-.qp-plan { font-size: 13px; color: var(--text-3); }
-.qp-price { font-size: 30px; font-weight: 700; letter-spacing: -.5px; margin: 2px 0 12px; color: var(--text); }
-.qp-method { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 15px; }
-.qp-method img { width: 24px; height: 24px; }
-.qp-box { position: relative; width: 212px; height: 212px; padding: 10px; border: 2px solid var(--brand); border-radius: 16px; background: #fff; box-shadow: 0 6px 20px rgba(20,20,19,.08); }
-.qp-box svg { width: 100%; height: 100%; display: block; }
-.qp-logo { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 40px; height: 40px; padding: 4px; background: #fff; border-radius: 9px; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 4px rgba(0,0,0,.12); }
-.qp-logo img { width: 100%; height: 100%; }
-.qp-tip { margin-top: 14px; font-size: 14px; color: var(--text); }
-.qp-tip b { color: var(--clay-ink); }
-.qp-wait { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; color: var(--text-3); }
 .qp-spin { width: 13px; height: 13px; border: 2px solid var(--clay-line); border-top-color: var(--clay); border-radius: 50%; animation: spin 1s linear infinite; }
-.qp-no { margin-top: 4px; font-size: 12px; color: var(--text-3); }
-.qr-wrap { display: flex; gap: 22px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
-.qr { width: 196px; height: 196px; flex: 0 0 196px; border: 1px solid var(--line); border-radius: 12px; padding: 8px; background: #fff; }
-.qr svg { width: 100%; height: 100%; display: block; }
-.qr-side { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; }
-.qr-side b { font-size: 15px; }
-.usdt-amt { display: flex; align-items: center; gap: 8px; font-size: 14px; }
-.usdt-amt b { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--clay-ink); }
-.usdt-addr { display: flex; align-items: center; gap: 8px; }
-.usdt-addr code { font-family: var(--mono); font-size: 12px; background: var(--sunk); border-radius: 6px; padding: 5px 8px; word-break: break-all; }
-.pay-note { margin-top: 14px; font-size: 12.5px; line-height: 1.7; color: var(--amber-ink); background: var(--amber-soft); border-radius: 8px; padding: 9px 12px; }
-@media (max-width: 560px) { .plans { grid-template-columns: 1fr; } }
 
 /* 暗色代码区域里的滚动条 */
 .code pre::-webkit-scrollbar-thumb, .logs::-webkit-scrollbar-thumb, pre.cmd::-webkit-scrollbar-thumb, .tstep pre::-webkit-scrollbar-thumb { background: #3A3F4B; border: 2px solid var(--code-bg); }
@@ -784,10 +739,6 @@ body.dragging .dropmask { display: flex; }
 .sum-bar summary { cursor: pointer; }
 .sum-bar div { margin-top: 8px; white-space: pre-wrap; line-height: 1.7; color: var(--text-2); }
 /* 新版本提醒 */
-.upd-notes { background: var(--sunk); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font-size: 13.5px; }
-.upd-notes ul { margin: 6px 0 0; padding-left: 20px; line-height: 1.8; }
-.upd-bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
-.upd-bar i { display: block; height: 100%; background: var(--clay); transition: width .3s; }
 
 /* 模型回复正文（不参与界面翻译），不影响原有排版 */
 .md-body { display: contents; }
@@ -842,10 +793,6 @@ body.dragging .dropmask { display: flex; }
 .cv-row .btn.lg { flex: 0 0 auto; padding-left: 22px; padding-right: 22px; }
 
 /* 左下角：有新版本 */
-.side-toggle.upd-side { color: var(--clay-ink); font-weight: 600; background: var(--clay-soft); position: relative; }
-.side-toggle.upd-side:hover { background: var(--clay-line); }
-.side-toggle.upd-side[hidden] { display: none; }
-.upd-dot { position: absolute; top: 7px; left: 26px; width: 7px; height: 7px; border-radius: 50%; background: var(--clay); }
 
 /* 拖动调整栏宽 */
 .ag-wrap .chat-list { width: var(--ag-list-w, 200px); flex-basis: var(--ag-list-w, 200px); }

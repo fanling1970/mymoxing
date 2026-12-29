@@ -28,32 +28,6 @@
     go('video');
     go('overview');
     result.steps.push('settings, catalog and navigation');
-    const until = async (predicate, description) => {
-      for (let i = 0; i < 150; i++) {
-        if (predicate()) return;
-        await new Promise(r => setTimeout(r,100));
-      }
-      throw Error(description);
-    };
-    await until(() => S.newVer?.version === '3.1.1', 'automatic update check');
-    if (S.modal?.update) actions.laterUpdate();
-    assert(!(await ipc('accel_status')).member, 'unexpected initial membership');
-    await ipc('save_settings', {settings:{...S.settings, member_token:'unverified', member_expires:4102444800}});
-    assert(!(await ipc('accel_status')).member, 'settings write granted membership');
-    actions.openBuy();
-    await until(() => S.modal?.plan === 'fixture', 'checkout plans');
-    await actions.createOrder();
-    assert(S.modal?.step === 'pay' && S.modal.qrSvg.includes('<svg'), 'QR checkout');
-    assert(!(await ipc('accel_status')).member, 'unpaid order activated membership');
-    await until(() => S.accel.member && S.modal?.step === 'done', 'paid order confirmation');
-    closeModal();
-    assert((await ipc('accel_status')).member, 'paid membership not persisted');
-    let denied = false;
-    try { await ipc('activate_code', {code:'invalid'}); } catch { denied = true; }
-    assert(denied, 'invalid activation code accepted');
-    assert((await ipc('activate_code', {code:'FIXTURE-CODE'})).member, 'valid activation failed');
-    assert((await ipc('accel_recover', {email:'fixture@example.invalid'})).includes('受理'), 'recovery failed');
-    result.steps.push('automatic update notice, checkout, pending then paid, invalid/valid activation, email recovery');
     const path = __MODEL_FIXTURE__;
     if (path) {
       const imported = await ipc('import_path', {path});

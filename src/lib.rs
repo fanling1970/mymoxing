@@ -1,11 +1,9 @@
-mod account;
 mod agent;
 mod engine;
 mod hardware;
 mod media;
 mod models;
 mod state;
-mod updater;
 
 use serde_json::{json, Value};
 pub use state::Ctx;
@@ -21,7 +19,7 @@ static START: Mutex<()> = Mutex::new(());
 fn autostart(cmd: &str, on: bool) -> Reply {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let launcher = auto_launch::AutoLaunchBuilder::new()
-        .set_app_name("LocModel Reconstruction")
+        .set_app_name("mymoxing")
         .set_app_path(exe.to_str().ok_or("程序路径编码无效")?)
         .set_use_launch_agent(true)
         .build()
@@ -52,29 +50,19 @@ fn dispatch(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Reply {
     } else {
         None
     };
-    for module in [
-        updater::handle,
-        account::handle,
-        engine::handle,
-        models::handle,
-        media::handle,
-        agent::handle,
-    ] {
+    for module in [engine::handle, models::handle, media::handle, agent::handle] {
         if let Some(reply) = module(cmd, a, ctx, app) {
             return reply;
         }
     }
     match cmd {
-        "get_settings" => account::settings(ctx),
+        "get_settings" => ctx.settings(),
         "save_settings" => {
             let mut s = a
                 .get("settings")
                 .filter(|v| v.is_object())
                 .cloned()
                 .ok_or("设置必须是对象")?;
-            if let Some(base) = s.get("account_base") {
-                account::validate_base(base.as_str().ok_or("账号地址必须是字符串")?)?;
-            }
             if let Some(port) = s.get("port") {
                 if !port.as_u64().is_some_and(|p| (1024..=65535).contains(&p)) {
                     return Err("端口必须在 1024–65535 之间".into());
@@ -88,20 +76,14 @@ fn dispatch(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Reply {
             } else {
                 s["models_dir"] = json!(ctx.root.join("models"));
             }
-            // Only the verified account response may change entitlement or identity.
-            // Keep legacy fields on disk for migration when saving unrelated settings.
-            let fields = s.as_object_mut().unwrap();
-            for key in ["device_id", "member_token", "member_expires", "buy_email"] {
-                fields.remove(key);
-            }
             ctx.update("settings", json!({}), |settings| {
                 settings
                     .as_object_mut()
                     .ok_or("settings.json 格式错误")?
-                    .extend(fields.clone());
+                    .extend(s.as_object().unwrap().clone());
                 Ok(())
             })?;
-            account::settings(ctx)
+            ctx.settings()
         }
         "get_overview" => hardware::overview(ctx),
         "live_stats" | "sys_monitor" => Ok(hardware::monitor()),
@@ -129,23 +111,15 @@ fn dispatch(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Reply {
             Ok(Value::Null)
         }
         "pick_folder" => Ok(json!(rfd::FileDialog::new().pick_folder())),
-        "make_qr" => {
-            let qr = qrcode::QrCode::new(a["text"].as_str().ok_or("缺少二维码内容")?)
-                .map_err(|e| e.to_string())?;
-            Ok(json!(qr.render::<qrcode::render::svg::Color>().build()))
-        }
-        "refresh_membership" => account::restore(ctx),
-        "ping_servers" => models::ping_servers(ctx),
-        "close_pay_window" => Ok(Value::Null),
-        _ => Err(format!("重建版尚未实现命令 {cmd}")),
+        _ => Err(format!("不支持的命令 {cmd}")),
     }
 }
 pub fn builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .setup(|app| {
-            let root = env::var_os("LOCMODEL_DATA_DIR")
+            let root = env::var_os("MYMOXING_DATA_DIR")
                 .map(PathBuf::from)
-                .or_else(updater::portable_root)
+                .or_else(state::portable_root)
                 .unwrap_or(app.path().app_data_dir()?);
             app.manage(Ctx::new(root)?);
             Ok(())

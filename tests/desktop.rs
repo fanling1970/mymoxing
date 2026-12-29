@@ -8,15 +8,11 @@ use std::{
     time::Duration,
 };
 use tauri::{Listener, Manager};
-#[path = "support/account_mock.rs"]
-mod account_mock;
 
 fn main() {
     let dir = tempfile::tempdir().unwrap();
-    env::set_var("LOCMODEL_DATA_DIR", dir.path());
-    let settings = serde_json::json!({"account_base": account_mock::start()});
-    std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
-    let app = locmodel::builder()
+    env::set_var("MYMOXING_DATA_DIR", dir.path());
+    let app = mymoxing::builder()
         .build(tauri::generate_context!())
         .unwrap();
     let done = Arc::new(AtomicBool::new(false));
@@ -42,7 +38,7 @@ fn main() {
             if done.load(Ordering::Acquire) {
                 return;
             }
-            let fixture = serde_json::to_string(&env::var("LOCMODEL_TEST_GGUF").ok()).unwrap();
+            let fixture = serde_json::to_string(&env::var("MYMOXING_TEST_GGUF").ok()).unwrap();
             let js = include_str!("desktop.js").replace("__MODEL_FIXTURE__", &fixture);
             win.eval(&js).unwrap();
             std::thread::sleep(Duration::from_secs(2));
@@ -52,7 +48,7 @@ fn main() {
     });
     let status = app.run_return(|_, e| {
         if matches!(e, tauri::RunEvent::Exit) {
-            locmodel::shutdown()
+            mymoxing::shutdown()
         }
     });
     drop(dir);

@@ -3,9 +3,30 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
+
+fn portable_at(dir: &Path) -> Option<PathBuf> {
+    let data = dir.join("mymoxingData");
+    if !(dir.join("mymoxing.txt").is_file() || dir.join("mymoxing").exists() || data.is_dir()) {
+        return None;
+    }
+    fs::create_dir_all(&data).ok()?;
+    tempfile::Builder::new()
+        .prefix(".write-test")
+        .tempfile_in(&data)
+        .ok()?;
+    Some(data)
+}
+
+pub fn portable_root() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    portable_at(std::env::current_exe().ok()?.parent()?)
+}
+
 pub struct Ctx {
     pub root: PathBuf,
     io: Mutex<()>,
@@ -56,10 +77,26 @@ impl Ctx {
         Ok(v)
     }
     pub fn settings(&self) -> Reply {
-        let mut v = json!({"models_dir":self.root.join("models"),"images_dir":self.root.join("images"),"port":8686,"perf_kv":"f16","custom_mirror":"","account_base":"","accel_lines":[],"hf_token":"","github_mirror":"","auto_restart":true});
+        let mut v = json!({"models_dir":self.root.join("models"),"images_dir":self.root.join("images"),"port":8686,"perf_kv":"f16","custom_mirror":"","hf_token":"","github_mirror":"","auto_restart":true});
         let saved = self.read("settings", json!({}))?;
         let saved = saved.as_object().ok_or("settings.json 格式错误")?;
         v.as_object_mut().unwrap().extend(saved.clone());
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_marker_selects_a_data_directory_next_to_the_executable() {
+        let exe_dir = tempfile::tempdir().unwrap();
+        assert_eq!(portable_at(exe_dir.path()), None);
+        fs::write(exe_dir.path().join("mymoxing.txt"), "").unwrap();
+        let data = exe_dir.path().join("mymoxingData");
+        assert_eq!(portable_at(exe_dir.path()), Some(data.clone()));
+        fs::remove_file(exe_dir.path().join("mymoxing.txt")).unwrap();
+        assert_eq!(portable_at(exe_dir.path()), Some(data));
     }
 }

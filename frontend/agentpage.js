@@ -1,4 +1,4 @@
-// LocModel —— Agent：在选定的工作文件夹里执行长任务（建文件 / 写代码 / 改代码 / 跑命令 / 查资料）
+// mymoxing —— Agent：在选定的工作文件夹里执行长任务（建文件 / 写代码 / 改代码 / 跑命令 / 查资料）
 // 工作文件夹里的读写自动执行；执行命令、删除、动工作文件夹以外的文件先问用户
 'use strict';
 
@@ -108,7 +108,7 @@ const WRITE_TOOLS = ['write_file', 'edit_file', 'make_dir', 'delete_path'];
 
 function agentSystem(t) {
   return [
-    `你是 LocModel Agent，在用户的 ${OS_NAME} 电脑上替用户完成任务。`,
+    `你是 mymoxing Agent，在用户的 ${OS_NAME} 电脑上替用户完成任务。`,
     `工作文件夹：${t.ws}（所有相对路径都相对它）。现在是 ${new Date().toLocaleString('zh-CN', { hour12: false })}。`,
     '工作方式：',
     '1. 任务有 3 步以上时，先用 update_plan 列出计划；每开始、完成一步都更新计划状态。',

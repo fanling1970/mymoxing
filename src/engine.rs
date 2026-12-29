@@ -58,7 +58,7 @@ pub fn executable(ctx: &Ctx) -> Option<PathBuf> {
         .or_else(|| saved.as_str())
         .map(PathBuf::from)
         .into_iter()
-        .chain(env::var_os("LOCMODEL_LLAMA_SERVER").map(PathBuf::from))
+        .chain(env::var_os("MYMOXING_LLAMA_SERVER").map(PathBuf::from))
         .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()).map(|d| d.join(EXE)))
         .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(|d| Path::new(d).join(EXE)))
         .find(|p| p.is_file())
@@ -119,7 +119,7 @@ fn install(ctx: &Ctx, app: &AppHandle, force: bool) -> Reply {
         _ => return Err("请从设置导入适合本平台的 llama.cpp 引擎目录".into()),
     };
     let client = Client::builder()
-        .user_agent("LocModel-reconstruction")
+        .user_agent("mymoxing")
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;

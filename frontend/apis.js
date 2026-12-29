@@ -1,4 +1,4 @@
-// LocModel —— 第三方大模型 API（用户自己的 Key）+ 模型来源切换（本地 / API）
+// mymoxing —— 第三方大模型 API（用户自己的 Key）+ 模型来源切换（本地 / API）
 // 请求经 Rust 转发（避免跨域），流式结果通过 api-stream 事件回来；Key 只保存在本机
 'use strict';
 
