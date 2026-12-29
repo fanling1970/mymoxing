@@ -33,25 +33,31 @@ jobs:
         with:
           workspaces: '. -> target'
 
+      # 直接下载官方 tauri-cli 预编译产物（不走 releases API，避免未认证请求限流），
+      # 比 cargo install tauri-cli 编译快很多。
       - name: Install Tauri CLI 2 (prebuilt binary)
         shell: pwsh
+        env:
+          TAURI_CLI_VERSION: 2.13.1
         run: |
           $ErrorActionPreference = 'Stop'
-          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/tauri-apps/tauri/releases?per_page=100' |
-            Where-Object { $_.tag_name -like 'tauri-cli-v2.*' -and -not $_.prerelease } |
-            Select-Object -First 1
-          if (-not $release) { throw 'No tauri-cli v2 release found' }
-          $asset = $release.assets |
-            Where-Object { $_.name -eq 'cargo-tauri-x86_64-pc-windows-msvc.zip' } |
-            Select-Object -First 1
-          if (-not $asset) { throw "Prebuilt binary not found in $($release.tag_name)" }
-          Write-Host "Installing $($release.tag_name)"
+          $url = "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$env:TAURI_CLI_VERSION/cargo-tauri-x86_64-pc-windows-msvc.zip"
           $zip = Join-Path $env:RUNNER_TEMP 'cargo-tauri.zip'
           $dir = Join-Path $env:RUNNER_TEMP 'cargo-tauri'
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
+          for ($i = 1; $i -le 3; $i++) {
+            try {
+              Write-Host "Downloading $url (attempt $i)"
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+              break
+            } catch {
+              Write-Warning "Attempt $i failed: $($_.Exception.Message)"
+              if ($i -eq 3) { throw }
+              Start-Sleep -Seconds (5 * $i)
+            }
+          }
           Expand-Archive -Path $zip -DestinationPath $dir -Force
           Add-Content -Path $env:GITHUB_PATH -Value $dir
-          Get-ChildItem $dir | ForEach-Object { Write-Host $_.FullName }
+          & (Join-Path $dir 'cargo-tauri.exe') --version
 
       - name: Build NSIS installer
         run: cargo tauri build --bundles nsis
