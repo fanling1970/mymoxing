@@ -285,6 +285,17 @@ fn pick_projector(ctx: &Ctx, a: &Value) -> Reply {
     })?;
     Ok(json!(p))
 }
+pub(crate) fn fetch_files(
+    ctx: &Ctx,
+    repo: &str,
+    files: &[Value],
+    dir: &Path,
+    id: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl Fn(Value),
+) -> Result<Vec<PathBuf>, String> {
+    hub::fetch_files(ctx, repo, files, dir, id, cancel, progress)
+}
 pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &tauri::AppHandle) -> Option<Reply> {
     Some(match cmd {
         "get_catalog" => catalog(ctx),

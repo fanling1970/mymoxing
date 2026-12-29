@@ -925,6 +925,8 @@ body.pane-dragging iframe, body.pane-dragging .msgs { pointer-events: none; }
 .accel-sub b { font-size: 13.5px; }
 .accel-sub .muted { font-size: 12.5px; line-height: 1.7; }
 .accel-sel { width: 100%; font-size: 13px; }
+.accel-run { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2); padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); }
+.accel-run b { font-size: 13px; color: var(--text); }
 
 /* 顶部模型菜单：本地模型一键切换 */
 .src-group.first { border-top: 0; margin-top: 0; padding-top: 4px; }

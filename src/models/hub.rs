@@ -239,7 +239,8 @@ fn transfer(
         fs::File::open(&part)
             .and_then(|mut f| f.read_exact(&mut magic))
             .map_err(|e| e.to_string())?;
-        if &magic != b"GGUF" {
+        // .strata 是 Strata 自己的打包格式，只有 .gguf 才按 GGUF 头校验
+        if leaf.to_ascii_lowercase().ends_with(".gguf") && &magic != b"GGUF" {
             let _ = fs::remove_file(&part);
             return Err("下载的文件不是 GGUF".into());
         }
@@ -255,6 +256,26 @@ fn transfer(
     }
     Ok(paths)
 }
+// 供其它模块（加速引擎）复用同一套下载器：镜像、断点续传、SHA-256 校验都一致
+pub(super) fn fetch_files(
+    ctx: &Ctx,
+    repo: &str,
+    files: &[Value],
+    dir: &Path,
+    id: &str,
+    cancel: &AtomicBool,
+    emit_progress: impl Fn(Value),
+) -> Result<Vec<PathBuf>, String> {
+    let hub = Hub::new(ctx)?;
+    let info = hub.json(&["models", repo], &[("blobs", "true")])?;
+    let revision = info["sha"]
+        .as_str()
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("无效仓库版本")?
+        .to_string();
+    transfer(&hub, repo, &revision, files, dir, id, cancel, emit_progress)
+}
+
 fn download(cmd: &str, a: &Value, ctx: &Ctx, h: &Hub, app: &tauri::AppHandle) -> Reply {
     let projector_only = cmd == "fetch_mmproj";
     let model = if projector_only {
@@ -343,6 +364,9 @@ pub(super) fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &tauri::AppHandle) ->
         if id.starts_with("img:") || id == "sdengine" {
             crate::media::cancel_download(id);
             return Ok(Value::Null);
+        }
+        if id.starts_with("accel:") {
+            return crate::accel::cancel_job(id);
         }
         if let Some(f) = JOBS
             .lock()

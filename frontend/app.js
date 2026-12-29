@@ -68,6 +68,10 @@ const S = {
   localError: '',
   accelTab: 'strata', // 加速引擎当前标签
   accelTune: store.get('accelTune', false), // 启动前先调优
+  accelModels: undefined, // Strata 专用模型清单（Hugging Face 实际文件）
+  accelPack: null, // 选中的专用模型
+  accelRun: null, // 正在启动的引擎
+  accelBusy: false, // 安装 / 更新进行中
 };
 
 const BPW = { Q2_K: 3.0, Q3_K_M: 3.9, Q4_K_M: 4.85, Q5_K_M: 5.7, Q6_K: 6.6, Q8_0: 8.5, F16: 16, BF16: 16 };
@@ -598,38 +602,78 @@ function argsHtml(r) {
 }
 
 // ------------------------------------------------------------------ 加速引擎（Strata / Magnitude）
-// 都是开源项目，只支持部分模型；安装、版本、更新在这里，运行参数确认后再接
+// 都是开源项目，只支持部分模型：版本来自各自上游（Strata = GitHub releases，Magnitude = 清单接口），
+// 运行交给各自 CLI（strata launch / magnitude serve），这里只做检测、安装和状态显示
+function accelVer(x, pending) {
+  if (pending) return '正在检测…';
+  if (!x?.installed) return '未安装';
+  if (x.latest && x.version && x.latest !== x.version) {
+    return `<span style="color:var(--clay-ink);font-weight:600">有新版本 ${esc(x.latest)}（当前 ${esc(x.version)}）</span>`;
+  }
+  const mine = x.version ? `已安装 ${esc(x.version)}` : '已安装';
+  return x.latest ? `${mine} · 已是最新` : mine;
+}
+function accelBtn(x, engine) {
+  if (S.accelBusy) return '<button class="btn sm" disabled>处理中…</button>';
+  if (!x?.installed) return `<button class="btn sm primary" data-act="accelInstall" data-engine="${engine}">安装</button>`;
+  const newer = x.latest && x.version && x.latest !== x.version;
+  return `<button class="btn sm" data-act="accelCheck">检查更新</button>${newer ? `<button class="btn sm primary" data-act="accelInstall" data-engine="${engine}">更新到 ${esc(x.latest)}</button>` : ''}`;
+}
+// 引擎自己的运行状态（不占用 llama-server 的状态栏）
+function accelRunning(x, engine) {
+  const r = x?.running;
+  if (!r?.running) return '';
+  const base = r.base || (r.port ? `http://127.0.0.1:${r.port}${engine === 'magnitude' ? '/inference/v1' : '/v1'}` : '');
+  const state = engine === 'magnitude'
+    ? r.ready === false ? '正在启动服务' : '运行中'
+    : r.state === 'running' ? '运行中' : esc(r.state || '启动中');
+  return `<div class="accel-run"><span class="pulse ${r.ready === false ? '' : 'live'}"></span><b>${state}</b>
+    ${base ? `<code class="mono" style="font-size:12px">${esc(base)}</code>` : ''}
+    <button class="btn sm" data-act="accelStop" data-engine="${engine}" style="margin-left:auto">停止</button></div>`;
+}
+function accelPacksHtml() {
+  const packs = S.accelModels;
+  if (packs === undefined || packs === null) return '<div class="muted">正在读取 Hugging Face 上的文件清单…</div>';
+  if (!packs.length) return '<div class="muted">没能读到 Strata 的模型清单，检查网络或镜像设置后重试。</div>';
+  if (!S.accelPack || !packs.some((p) => p.id === S.accelPack)) S.accelPack = packs[0].id;
+  const cur = packs.find((p) => p.id === S.accelPack) || packs[0];
+  const note = cur.incomplete ? '<span style="color:var(--red-ink)">清单里缺少文件，暂不能下载</span>' : cur.installed ? '已下载到本机的 Strata 模型目录' : `需要 ${fmtGB(cur.bytes)}`;
+  return `<select class="input accel-sel" data-change="accelPack" aria-label="Strata 专用模型">
+      ${packs.map((p) => `<option value="${esc(p.id)}" ${p.id === cur.id ? 'selected' : ''}>${esc(p.title)} · ${fmtGB(p.bytes)}${p.installed ? ' · 已下载' : ''}</option>`).join('')}
+    </select>
+    <div class="row" style="gap:8px;align-items:center">
+      <span class="muted" style="font-size:12px">${note}</span>
+      <div style="margin-left:auto">${dlSlot(`accel:strata:${cur.id}`, cur.installed
+        ? `<button class="btn sm primary" data-act="accelRun" data-engine="strata" data-path="${esc(cur.dir)}" ${S.accelRun ? 'disabled' : ''}>运行（已下载）</button>`
+        : `<button class="btn sm" data-act="accelDownload" data-id="${esc(cur.id)}" ${cur.incomplete ? 'disabled' : ''}>下载</button>`)}</div>
+    </div>`;
+}
 function accelHtml() {
   const tab = S.accelTab === 'magnitude' ? 'magnitude' : 'strata';
+  const pending = S.accel === undefined || S.accel === null;
   const st = S.accel?.strata;
-  const ver = S.accel === undefined || S.accel === null
-    ? '正在检测…'
-    : !st?.installed
-      ? '未安装'
-      : st.latest && st.version && st.latest !== st.version
-        ? `<span style="color:var(--clay-ink);font-weight:600">有新版本 ${esc(st.latest)}</span>`
-        : `已是最新版${st.version ? ' ' + esc(st.version) : ''}`;
-  const btn = st?.installed
-    ? '<button class="btn sm" data-act="accelCheck">检查更新</button>'
-    : `<button class="btn sm" data-act="accelInstall" ${S.accelBusy ? 'disabled' : ''}>${S.accelBusy ? '安装中…' : '安装'}</button>`;
+  const mg = S.accel?.magnitude;
+  const busy = S.accelRun ? 'disabled' : '';
   const cards = {
     strata: `<div class="accel-card">
       <div class="accel-title"><b>Strata 引擎</b><span class="tag">开源</span></div>
-      <p>专门跑大 MoE 模型：常用的专家放显卡、其余放内存和硬盘，显存小也能跑大模型，速度常比默认引擎快。只支持 Qwen3.8-Flash-Next、Qwen3.6-35B-A3B、Qwen4-35B-A3B、Ornith-1.5、HY-4-Flash、Inkling-2-Mini、Ling-3.2-Air；显卡要 NVIDIA RTX 20 系列及以上或部分 AMD 显卡。模型文件原地使用；第一次运行会先下载适合你显卡的推理核心（几百 MB）。</p>
-      <p>新版还能运行 Muse-Glimmer 1.5 30B、NemoChonk Nano 和 DeepSeek-V4.1-Flash，也支持部分 Intel Arc 显卡。</p>
-      <div class="accel-ver"><span class="muted">${ver}</span>${btn}</div>
-      <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最快的设置，可能再快一些。每个模型第一次要多等约 20 分钟，调好的结果会记住，以后启动不用再等）</span></label>
-      <button class="btn block" data-act="accelRun" data-e="strata">用 Strata 运行这个模型</button>
+      <p>专门跑大 MoE 模型：常用的专家放显卡，其余放内存和硬盘，显存小也能跑大模型，常比默认引擎快。只支持它自己列表里的模型；显卡要 NVIDIA、AMD 或部分 Intel 显卡（macOS 走 Metal）。模型文件原地使用；第一次运行会自动下载适合你显卡的推理核心（几百 MB 到 1 GB）。</p>
+      <div class="accel-ver"><span class="muted">${accelVer(st, pending)}</span>${accelBtn(st, 'strata')}</div>
+      ${accelRunning(st, 'strata')}
+      <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最快的设置，可能再快一些。每个模型第一次要多等一会儿，调好的结果会记住，以后启动不用再等）</span></label>
+      <button class="btn block" data-act="accelRun" data-engine="strata" ${busy || !S.run.path || !st?.installed ? 'disabled' : ''}>${S.accelRun?.engine === 'strata' ? '正在启动…' : '用 Strata 运行这个模型'}</button>
       <div class="accel-sub"><b>下载 Strata 专用模型</b>
-        <div class="muted">Strata 官方为它优化过的模型（例如 Qwen4-35B-A3B 的 .strata 版，要配套的 PLE 查表文件和分词器一起用）。选好后自动下载全部需要的文件并运行，可以断点续传。</div>
-        <select class="input accel-sel" aria-label="Strata 专用模型"><option>Qwen4-35B-A3B · Balanced（下载约 34 GB，16 GB 显卡起）</option></select>
-        <button class="btn block" data-act="accelRun" data-e="strata">运行（已下载）</button>
+        <div class="muted">从 Hugging Face 官方仓库读到的实际文件清单（含大小），下载到本机的 Strata 模型目录，走模型下载同一个下载器（支持镜像和断点续传）。</div>
+        ${accelPacksHtml()}
       </div>
     </div>`,
     magnitude: `<div class="accel-card">
       <div class="accel-title"><b>Magnitude 引擎</b><span class="tag">开源</span></div>
-      <p>模型比显存大很多时（例如 100 GB 的 MoE 模型配 24 GB 显卡）可能比默认引擎快很多：它会先在你的显卡上调优，并提前把放不下的专家从内存 / 硬盘读进来。只支持 Qwen 3.5 ~ 4、Gemma 4、DeepSeek V4.1、GLM-5.3 Flash、Nemotron 等家族；N 卡要 RTX 30 系列及以上。模型文件原地使用，不用重新下载；第一次运行要先调优，等一两分钟。</p>
-      <button class="btn block" data-act="accelRun" data-e="magnitude">用 Magnitude 运行这个模型</button>
+      <p>把模型分摊到显卡、内存和硬盘；服务起在 <code class="mono">http://127.0.0.1:10100/inference/v1</code>（OpenAI 兼容）。模型文件原地扫描，不复制不重下；第一次运行要先评估几分钟。</p>
+      <div class="accel-ver"><span class="muted">${accelVer(mg, pending)}</span>${accelBtn(mg, 'magnitude')}</div>
+      ${accelRunning(mg, 'magnitude')}
+      <button class="btn block" data-act="accelRun" data-engine="magnitude" ${busy || !S.run.path || !mg?.installed ? 'disabled' : ''}>${S.accelRun?.engine === 'magnitude' ? '正在启动…' : '用 Magnitude 运行这个模型'}</button>
+      <div class="muted" style="font-size:12px">选中的模型所在文件夹会加进 Magnitude 的扫描目录，然后用 <code class="mono">magnitude models load</code> 加载。桌面版也在跑时，它会优先接管 10100 端口。</div>
     </div>`,
   };
   return `<section class="card accel"><details data-open="accelOpen" ${S.run.accelOpen ? 'open' : ''}><summary>加速引擎</summary>
@@ -657,9 +701,16 @@ function pageRun() {
     S.accel = null;
     invoke('accel_info').then((v) => { S.accel = v; if (S.page === 'run') render(); }).catch(() => {});
   }
+  // Strata 专用模型的清单按需读取（后端缓存 10 分钟）
+  if (S.accelModels === undefined) {
+    S.accelModels = null;
+    invoke('accel_models', { engine: 'strata' })
+      .then((v) => { S.accelModels = v; if (S.page === 'run') render(); })
+      .catch(() => { S.accelModels = []; });
+  }
 
   if (!locals.length) {
-    return `<div class="page"><h1>运行</h1>${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}<div class="card empty">还没有模型。<br><button class="btn primary" style="margin-top:12px" data-act="go" data-page="models">去下载模型</button></div></div>`;
+    return `<div class="page"><h1>运行</h1>${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}<div class="card empty">还没有模型。<br><button class="btn primary" style="margin-top:12px" data-act="go" data-page="models">去下载模型</button></div>${accelHtml()}</div>`;
   }
 
   const opts = locals.map((x) => `<option value="${esc(x.path)}" ${x.path === r.path ? 'selected' : ''}>${esc(x.name)} · ${esc(x.info.file_type)} · ${fmtGB(x.info.total_bytes)}</option>`).join('');
@@ -1720,23 +1771,64 @@ const actions = {
     render();
   },
   accelCheck: async () => {
-    const v = await call('accel_check');
-    S.accel = v;
+    S.accel = await call('accel_check');
     render();
-    toast(v?.strata?.latest ? `最新版 ${v.strata.latest}` : '没查到最新版本，稍后再试');
+    const s = S.accel?.strata;
+    const m = S.accel?.magnitude;
+    toast(s?.latest || m?.latest ? `Strata ${s?.latest || '未知'} · Magnitude ${m?.latest || '未知'}` : '没查到最新版本，稍后再试', 4000);
   },
-  accelInstall: async () => {
+  accelInstall: async (d) => {
+    const engine = d.engine === 'magnitude' ? 'magnitude' : 'strata';
     S.accelBusy = true;
     render();
     try {
-      S.accel = await call('accel_install');
+      S.accel = await call('accel_install', { engine });
+      toast(`${engine === 'strata' ? 'Strata' : 'Magnitude'} 已就绪`);
     } finally {
       S.accelBusy = false;
       render();
     }
   },
-  // 运行交给引擎的参数（模型格式、启动参数）还没确认，先明确告诉用户，不猜着接
-  accelRun: () => toast('Strata / Magnitude 的运行参数还没确认，确认后再接上'),
+  accelStop: async (d) => {
+    const engine = d.engine === 'magnitude' ? 'magnitude' : 'strata';
+    await call('accel_stop', { engine }).catch(() => {});
+    S.accel = await call('accel_info').catch(() => S.accel);
+    render();
+    toast('已停止');
+  },
+  // 专用模型下载：走模型层同一个下载器，进度事件 id 是 accel:strata:<id>
+  accelDownload: async (d) => {
+    try {
+      const r = await call('accel_download', { engine: 'strata', id: d.id });
+      toast(`已下载到 ${r.dir}`, 4000);
+      invoke('accel_models', { engine: 'strata' })
+        .then((v) => { S.accelModels = v; if (S.page === 'run') render(); })
+        .catch(() => {});
+    } catch {}
+    render();
+  },
+  // 运行交给引擎自己的 CLI：Strata = strata launch，Magnitude = magnitude serve + models load
+  accelRun: async (d) => {
+    const engine = d.engine === 'magnitude' ? 'magnitude' : 'strata';
+    const path = d.path || S.run.path;
+    if (!path) return toast('先在上面选一个模型');
+    S.accelRun = { engine };
+    render();
+    try {
+      const r = await call('accel_run', {
+        engine,
+        path,
+        ctx: S.run.ctx || 0,
+        tune: engine === 'strata' ? !!S.accelTune : false,
+      });
+      S.accel = await call('accel_info').catch(() => S.accel);
+      toast(`${engine === 'strata' ? 'Strata' : 'Magnitude'} 已运行：${r.base}`, 5000);
+    } catch {}
+    finally {
+      S.accelRun = null;
+      render();
+    }
+  },
   redetectGpu: async () => {
     toast('正在重新检测硬件…');
     await loadOverview(true);
@@ -1788,6 +1880,10 @@ const changeHandlers = {
   accelTune: (el) => {
     S.accelTune = !!el.checked;
     store.set('accelTune', S.accelTune);
+  },
+  accelPack: (el) => {
+    S.accelPack = el.value;
+    render();
   },
 };
 
@@ -1916,6 +2012,18 @@ listen('server-status', (e) => {
   renderSide();
   if (S.page === 'run' || S.page === 'chat') render();
 });
+// 加速引擎的运行状态：只在有引擎跑着时轮询，状态变了才重绘
+setInterval(async () => {
+  if (S.page !== 'run' || !S.accel) return;
+  const before = JSON.stringify([S.accel.strata?.running, S.accel.magnitude?.running]);
+  if (!S.accel.strata?.running?.running && !S.accel.magnitude?.running?.running) return;
+  try {
+    const v = await invoke('accel_status');
+    if (S.accel.strata) S.accel.strata.running = v.strata;
+    if (S.accel.magnitude) S.accel.magnitude.running = v.magnitude;
+    if (before !== JSON.stringify([v.strata, v.magnitude])) render();
+  } catch {}
+}, 6000);
 
 // 加载中每秒刷新一次进度（只更新进度框，不整页重绘）
 setInterval(async () => {
