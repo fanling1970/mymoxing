@@ -1,0 +1,64 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 本项目没有 package.json，Tauri CLI 会把前端目录回退到父目录，
+  # 这里显式指向仓库根，保证 frontendDist (frontend) 能被正确解析。
+  TAURI_FRONTEND_PATH: ${{ github.workspace }}
+
+jobs:
+  build-windows:
+    name: Windows / NSIS
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Install Tauri CLI 2 (prebuilt binary)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/tauri-apps/tauri/releases?per_page=100' |
+            Where-Object { $_.tag_name -like 'tauri-cli-v2.*' -and -not $_.prerelease } |
+            Select-Object -First 1
+          if (-not $release) { throw 'No tauri-cli v2 release found' }
+          $asset = $release.assets |
+            Where-Object { $_.name -eq 'cargo-tauri-x86_64-pc-windows-msvc.zip' } |
+            Select-Object -First 1
+          if (-not $asset) { throw "Prebuilt binary not found in $($release.tag_name)" }
+          Write-Host "Installing $($release.tag_name)"
+          $zip = Join-Path $env:RUNNER_TEMP 'cargo-tauri.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'cargo-tauri'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          Get-ChildItem $dir | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Build NSIS installer
+        run: cargo tauri build --bundles nsis
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: locmodel-windows-nsis
+          path: target/release/bundle
+          if-no-files-found: error
