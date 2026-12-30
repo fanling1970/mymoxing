@@ -85,9 +85,11 @@ fn terminate(child: &mut Child) {
         .args(["-KILL", &format!("-{}", child.id())])
         .output();
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &child.id().to_string()])
-        .output();
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &child.id().to_string()]);
+        let _ = crate::hidden(&mut cmd).output();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -109,6 +111,7 @@ fn shell(root: &Path, a: &Value) -> Reply {
             "-Command",
             &format!("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); {command}"),
         ]);
+        crate::hidden(&mut c);
         c
     };
     #[cfg(unix)]

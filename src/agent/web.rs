@@ -119,21 +119,23 @@ pub(super) fn browse(url: &str) -> Reply {
         .prefix("mymoxing-browse-")
         .tempdir()
         .map_err(err)?;
-    let mut child = Command::new(exe)
-        .args([
-            "--headless",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--virtual-time-budget=8000",
-            "--window-size=1280,1600",
-            "--user-data-dir",
-        ])
-        .arg(profile.path())
-        .args(["--dump-dom", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--headless",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--virtual-time-budget=8000",
+        "--window-size=1280,1600",
+        "--user-data-dir",
+    ])
+    .arg(profile.path())
+    .args(["--dump-dom", url])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    crate::hidden(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("打不开浏览器：{e}"))?;
     let stdout = child.stdout.take().ok_or("浏览器没有输出")?;

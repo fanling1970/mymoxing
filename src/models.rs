@@ -124,6 +124,57 @@ fn list(ctx: &Ctx) -> Reply {
     }
     Ok(json!(out))
 }
+
+// 设置里的模型目录自动扫一遍：普通 GGUF（跳过分片后面的和看图组件）自动登记，
+// 不用每次手动「导入本地 GGUF」
+fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                // Strata 自己的模型目录不按普通 GGUF 登记（那些文件只有 Strata 引擎认）
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if depth == 0 || name == "strata" || name.starts_with("strata-") {
+                    continue;
+                }
+                walk_gguf(&path, depth - 1, out);
+            }
+            Ok(_) => {
+                let is_gguf = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                if is_gguf {
+                    out.push(path);
+                }
+            }
+            Err(_) => (),
+        }
+    }
+}
+fn scan(ctx: &Ctx) -> Reply {
+    let dir = base(ctx)?;
+    let mut files = Vec::new();
+    walk_gguf(&dir, 3, &mut files);
+    files.sort();
+    let mut found = 0usize;
+    for path in files {
+        if gguf::is_projector(&path) {
+            continue;
+        }
+        // 分片只登记第一片（gguf::shards 会把整组分片算进去）
+        if gguf::shards(&path).map(|list| list.first() != Some(&path)).unwrap_or(true) {
+            continue;
+        }
+        if register(ctx, &path, true, Value::Null, None).is_ok() {
+            found += 1;
+        }
+    }
+    Ok(json!({"dir": dir, "models": found}))
+}
 pub fn forget_moved(ctx: &Ctx, old_path: &Path) -> Result<(), String> {
     let Some(key) = old_path.to_str() else {
         return Ok(());
@@ -300,6 +351,7 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &tauri::AppHandle) -> Option
     Some(match cmd {
         "get_catalog" => catalog(ctx),
         "list_local" => list(ctx),
+        "scan_models" => scan(ctx),
         "remove_local" => remove(ctx, a),
         "pick_gguf" => Ok(json!(rfd::FileDialog::new()
             .add_filter("GGUF", &["gguf"])

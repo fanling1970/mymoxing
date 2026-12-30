@@ -133,6 +133,7 @@ fn start(ctx: &Ctx, a: &Value) -> Reply {
     let file = fs::File::create(ctx.root.join("sd-server.log")).map_err(err)?;
     cmd.stdout(Stdio::from(file.try_clone().map_err(err)?))
         .stderr(Stdio::from(file));
+    crate::hidden(&mut cmd);
     crate::engine::stop();
     stop();
     drop(listener);

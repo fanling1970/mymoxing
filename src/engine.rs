@@ -410,7 +410,7 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     if level >= 3 {
         cmd.env("GGML_CUDA_DISABLE_GRAPHS", "1");
     }
-    let mut child = cmd
+    let mut child = crate::hidden(&mut cmd)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
@@ -484,7 +484,9 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
 }
 fn check_engine(ctx: &Ctx) -> Reply {
     let exe = executable(ctx).ok_or("未检测到引擎")?;
-    let output = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    crate::hidden(&mut cmd);
+    let output = cmd
         .arg("--list-devices")
         .output()
         .map_err(|e| e.to_string())?;

@@ -11,11 +11,23 @@ pub use state::Ctx;
 use std::{
     env,
     path::{Path, PathBuf},
+    process::Command,
     sync::Mutex,
 };
 use tauri::{AppHandle, Manager};
 pub type Reply = Result<Value, String>;
 static START: Mutex<()> = Mutex::new(());
+
+/// 后台起的子进程一律不弹控制台窗口（Windows 上 CREATE_NO_WINDOW），
+/// 输出仍然走 Stdio 管道，采集进运行日志。
+pub(crate) fn hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
 
 fn autostart(cmd: &str, on: bool) -> Reply {
     let exe = env::current_exe().map_err(|e| e.to_string())?;

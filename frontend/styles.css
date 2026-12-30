@@ -913,7 +913,9 @@ body.pane-dragging iframe, body.pane-dragging .msgs { pointer-events: none; }
 /* 加速引擎 */
 .accel > details > summary { font-size: 15px; font-weight: 600; cursor: pointer; }
 .accel-intro { font-size: 12.5px; color: var(--text-2); line-height: 1.7; margin: 10px 0 12px; }
-.accel-tabs { margin-bottom: 12px; }
+/* 引擎切换：和原版一样的小胶囊，两个并排（.seg 在别处被容量尺改成了竖排，不能复用） */
+.accel-tabs { display: inline-flex; justify-content: flex-start; margin: 0 0 12px; margin-left: 0; }
+.accel-tabs button { padding: 5px 14px; font-size: 13px; }
 .accel-card { display: flex; flex-direction: column; gap: 10px; border: 1px solid var(--line); background: var(--sunk); border-radius: 12px; padding: 14px 16px; }
 .accel-title { display: flex; align-items: center; gap: 8px; }
 .accel-title b { font-size: 14.5px; }

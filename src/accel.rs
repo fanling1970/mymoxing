@@ -34,6 +34,11 @@ static MAG_LATEST: LazyLock<Mutex<Option<(Instant, Option<String>)>>> =
 static CATALOG: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+// 家族 + 型号 => Strata 的数据目录里对应的文件夹（每组只问一次 CLI）
+static FOLDERS: LazyLock<Mutex<HashMap<String, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+// strata launch 会一直挂在前台跟着模型服务，句柄留着，停止时一起收拾
+static STRATA_CHILD: LazyLock<Mutex<Option<Child>>> = LazyLock::new(|| Mutex::new(None));
 
 // ------------------------------------------------------------------ 通用
 
@@ -78,12 +83,7 @@ fn proxied(ctx: &Ctx, url: &str) -> String {
 }
 
 fn hidden(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd
+    crate::hidden(cmd)
 }
 
 fn home() -> Option<PathBuf> {
@@ -121,6 +121,16 @@ fn tail(text: &str, max: usize) -> String {
         cut += 1;
     }
     text[cut..].to_string()
+}
+// 界面上的提示只显示一行：把多行输出压成一行，失败原因一眼能看完
+fn tail_line(text: &str, max: usize) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    tail(&joined, max)
 }
 
 fn sha256_of(path: &Path) -> Result<String, String> {
@@ -167,28 +177,6 @@ fn free_port(start: u16) -> u16 {
     (start..=start.saturating_add(50))
         .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
         .unwrap_or(start)
-}
-
-fn wait_http(url: &str, secs: u64) -> bool {
-    let Ok(client) = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
-        return false;
-    };
-    let until = Instant::now() + Duration::from_secs(secs);
-    loop {
-        if let Ok(r) = client.get(url).send() {
-            if r.status().is_success() || r.status() == reqwest::StatusCode::UNAUTHORIZED {
-                return true;
-            }
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(700));
-    }
 }
 
 fn pipe(reader: impl Read + Send + 'static, app: AppHandle, tag: &'static str, sink: Arc<Mutex<String>>) {
@@ -243,7 +231,7 @@ fn run_capture(
                 let _ = child.kill();
                 let _ = child.wait();
                 let text = sink.lock().map(|b| b.clone()).unwrap_or_default();
-                return Err(format!("等待超时，已中止。最后的输出：{}", tail(&text, 400)));
+                return Err(format!("等待超时，已中止。最后的输出：{}", tail_line(&text, 400)));
             }
         }
     };
@@ -254,8 +242,8 @@ fn run_capture(
 
 // ------------------------------------------------------------------ Strata
 
-// 已安装的 Strata：优先用桌面/终端版自带的控制组件（python + strata.py），
-// 没有就用 PATH 里的 strata 命令
+// 已安装的 Strata：优先用官方安装脚本装好的 Terminal（%LOCALAPPDATA%\Strata\terminal），
+// 其次是早期桌面版自带的控制组件（python + strata.py），最后才是 PATH 里的 strata 命令
 struct Strata {
     program: PathBuf,
     prefix: Vec<String>,
@@ -263,8 +251,21 @@ struct Strata {
 }
 
 impl Strata {
+    fn batch(&self) -> bool {
+        self.program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    }
     fn command(&self, args: &[String]) -> Command {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = if self.batch() {
+            // .cmd / .bat 不能直接 CreateProcess，交给 cmd.exe 执行（同样不弹窗口）
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/s", "/c"]).arg(&self.program);
+            c
+        } else {
+            Command::new(&self.program)
+        };
         cmd.args(&self.prefix).args(args);
         hidden(&mut cmd);
         cmd
@@ -294,44 +295,78 @@ impl Strata {
     }
 }
 
-fn strata() -> Option<Strata> {
-    if let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let control = base.join("Strata").join("components").join("control");
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(text) = fs::read_to_string(control.join("active.json")) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(folder) = v["folder"].as_str() {
-                    dirs.push(control.join(folder));
-                }
-            }
-        }
-        if let Ok(read) = fs::read_dir(&control) {
-            let mut rest: Vec<PathBuf> = read
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            rest.sort();
-            rest.reverse();
-            dirs.extend(rest);
-        }
-        for dir in dirs {
-            let script = dir.join("strata.py");
-            let python = if cfg!(windows) {
-                dir.join("python").join("python.exe")
-            } else {
-                dir.join("python").join("bin").join("python3")
-            };
-            if script.is_file() && python.is_file() {
+// 官方 install.ps1 装出来的命令行：%LOCALAPPDATA%\Strata\terminal\<版本>\bin\strata.cmd
+fn strata_terminal(base: &Path) -> Option<Strata> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(base.join("terminal"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.reverse();
+    for dir in dirs {
+        let bin = dir.join("bin");
+        for name in ["strata.exe", "strata.cmd", "strata"] {
+            let program = bin.join(name);
+            if program.is_file() {
                 return Some(Strata {
-                    path: script.display().to_string(),
-                    program: python,
-                    prefix: vec![script.display().to_string()],
+                    path: program.display().to_string(),
+                    program,
+                    prefix: Vec::new(),
                 });
             }
         }
     }
-    ["strata.cmd", "strata.exe", "strata"]
+    None
+}
+
+fn strata_control(base: &Path) -> Option<Strata> {
+    let control = base.join("components").join("control");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(text) = fs::read_to_string(control.join("active.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(folder) = v["folder"].as_str() {
+                dirs.push(control.join(folder));
+            }
+        }
+    }
+    if let Ok(read) = fs::read_dir(&control) {
+        let mut rest: Vec<PathBuf> = read
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        rest.sort();
+        rest.reverse();
+        dirs.extend(rest);
+    }
+    dirs.into_iter().find_map(|dir| {
+        let script = dir.join("strata.py");
+        let python = if cfg!(windows) {
+            dir.join("python").join("python.exe")
+        } else {
+            dir.join("python").join("bin").join("python3")
+        };
+        (script.is_file() && python.is_file()).then(|| Strata {
+            path: script.display().to_string(),
+            program: python,
+            prefix: vec![script.display().to_string()],
+        })
+    })
+}
+
+fn strata() -> Option<Strata> {
+    if let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let base = base.join("Strata");
+        if let Some(cli) = strata_terminal(&base) {
+            return Some(cli);
+        }
+        if let Some(cli) = strata_control(&base) {
+            return Some(cli);
+        }
+    }
+    ["strata.exe", "strata.cmd", "strata"]
         .iter()
         .find_map(|name| which(name))
         .map(|p| Strata {
@@ -340,6 +375,73 @@ fn strata() -> Option<Strata> {
             prefix: Vec::new(),
         })
 }
+
+// Strata 自己的模型目录：桌面版把用户选的文件夹记在 app-settings.json 里，
+// 没设置时用我们自己的数据目录（启动时再用 --data-dir 明确告诉它，两边始终一致）
+fn strata_data_dir(ctx: &Ctx) -> PathBuf {
+    if let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let file = base.join("Strata").join("app-settings.json");
+        if let Ok(text) = fs::read_to_string(&file) {
+            if let Some(dir) = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["data_dir"].as_str().map(str::trim).map(PathBuf::from))
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                return dir;
+            }
+        }
+    }
+    // 没设置过时放在设置里的模型目录下面（和原版一样是 <模型目录>/strata）
+    let models = ctx
+        .settings()
+        .ok()
+        .and_then(|s| s["models_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| ctx.root.join("models"));
+    models.join("strata")
+}
+
+// `strata models explain <型号> --family <家族> --output json` 是官方给机器读的口径，
+// 里面直接给出一族模型在本机应该放在哪个文件夹（不同家族的命名规则不一样）
+fn strata_folder(cli: Option<&Strata>, data: &Path, family: &str, model: &str) -> PathBuf {
+    let key = format!("{}\u{1}{family}\u{1}{model}", data.display());
+    if let Some(dir) = FOLDERS.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return dir;
+    }
+    let mut dir = None;
+    if let Some(cli) = cli {
+        if let Some(v) = cli.json(&[
+            "models".to_string(),
+            "explain".to_string(),
+            model.to_string(),
+            "--family".to_string(),
+            family.to_string(),
+            "--data-dir".to_string(),
+            data.display().to_string(),
+            "--output".to_string(),
+            "json".to_string(),
+        ]) {
+            for candidate in [&v["folder"], &v["tried"][0]["path"]] {
+                if let Some(path) = candidate.as_str().filter(|s| !s.is_empty()) {
+                    dir = Some(PathBuf::from(path));
+                    break;
+                }
+            }
+        }
+    }
+    // 没装 Strata 时按已知规则兜底：成包的家族按包名分文件夹，其余按家族分文件夹
+    let dir = dir.unwrap_or_else(|| {
+        if family == "glimmer" || family == "deepseek41" {
+            data.join("models").join(format!("{family}-{model}"))
+        } else {
+            data.join("models").join(family)
+        }
+    });
+    if let Ok(mut map) = FOLDERS.lock() {
+        map.insert(key, dir.clone());
+    }
+    dir
+}
+
 
 fn strata_latest(refresh: bool) -> Option<String> {
     if !refresh {
@@ -382,7 +484,7 @@ fn strata_running(cli: &Strata) -> Value {
     })
 }
 
-fn strata_info(refresh: bool) -> Value {
+fn strata_info(ctx: &Ctx, refresh: bool) -> Value {
     let cli = strata();
     let version = cli.as_ref().and_then(|c| c.version());
     let running = cli
@@ -394,6 +496,7 @@ fn strata_info(refresh: bool) -> Value {
         "version": version,
         "latest": strata_latest(refresh),
         "path": cli.as_ref().map(|c| c.path.clone()),
+        "data_dir": strata_data_dir(ctx),
         "port": STRATA_PORT,
         "repo": STRATA_REPO,
         "running": running,
@@ -431,8 +534,16 @@ fn install_strata(ctx: &Ctx, app: &AppHandle) -> Reply {
         "strata",
         format!("已下载 {size} 字节并校验，正在运行安装脚本（可能需要几分钟）…"),
     );
+    // 安装脚本会用同一个组件目录做 `strata update --check`；有服务在跑时它会直接报
+    // 「another update is already running」，所以先停掉正在跑的实例
+    if let Some(cli) = strata() {
+        let _ = cli.output(&["launch".to_string(), "--stop".to_string()]);
+        emit(app, "strata", "已先停掉正在运行的 Strata 实例，避免安装时组件目录被占用。");
+        thread::sleep(Duration::from_millis(800));
+    }
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
+        "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -440,33 +551,52 @@ fn install_strata(ctx: &Ctx, app: &AppHandle) -> Reply {
         "-File",
     ])
     .arg(&file);
+    hidden(&mut cmd);
     let (status, text) = run_capture(&mut cmd, app, "strata", Duration::from_secs(1800))?;
     if !status.success() {
-        return Err(format!("安装脚本返回错误：{}", tail(&text, 500)));
+        return Err(format!("安装脚本返回错误：{}", tail_line(&text, 600)));
     }
-    emit(app, "strata", "安装脚本已结束。");
-    Ok(strata_info(true))
+    // 脚本可能「正常退出」但没有装成（例如 PATH 还没生效）：这里以磁盘上的实际文件为准
+    let Some(cli) = strata() else {
+        return Err(format!(
+            "安装脚本已结束，但没找到装好的 Strata（看运行日志）。最后的输出：{}",
+            tail_line(&text, 600)
+        ));
+    };
+    emit(
+        app,
+        "strata",
+        format!("安装脚本已结束，已找到 {}", cli.path),
+    );
+    *STRATA_LATEST.lock().unwrap() = None;
+    // 装好后清单缓存作废：目标文件夹可能刚变（新版本换了目录规则）
+    *CATALOG.lock().unwrap() = None;
+    if let Ok(mut map) = FOLDERS.lock() {
+        map.clear();
+    }
+    Ok(strata_info(ctx, true))
 }
 
 fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     let cli = strata().ok_or("尚未安装 Strata，请先点「安装」")?;
+    let data = strata_data_dir(ctx);
     let mut args: Vec<String> = vec!["launch".into()];
-    if let Some(path) = a["path"].as_str().filter(|s| !s.is_empty()) {
+    let family = a["family"].as_str().filter(|s| !s.is_empty());
+    let model = a["model"].as_str().filter(|s| !s.is_empty());
+    if let (Some(family), Some(model)) = (family, model) {
+        // 专用模型按家族 + 型号启动：Strata 到自己数据目录的对应文件夹里取文件
+        args.extend(["--model".into(), model.into(), "--family".into(), family.into()]);
+    } else if let Some(path) = a["path"].as_str().filter(|s| !s.is_empty()) {
         args.extend(["--model-path".into(), path.into()]);
     } else {
-        let model = a["model"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("缺少要运行的模型")?;
-        let family = a["family"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("缺少模型家族")?;
-        args.extend(["--model".into(), model.into(), "--family".into(), family.into()]);
+        return Err("缺少要运行的模型".into());
     }
-    if let Some(dir) = a["data_dir"].as_str().filter(|s| !s.is_empty()) {
-        args.extend(["--data-dir".into(), dir.into()]);
-    }
+    let dir = a["data_dir"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| data.display().to_string());
+    args.extend(["--data-dir".into(), dir]);
     if let Some(n) = a["ctx"].as_u64().filter(|n| *n > 0) {
         args.extend(["--context".into(), n.to_string()]);
     }
@@ -485,54 +615,84 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     args.extend(["--no-tui".into(), "--yes".into(), "--restart".into(), "--output".into(), "json".into()]);
     emit(app, "strata", format!("strata {}", shell_words::join(&args)));
     let mut cmd = cli.command(&args);
-    let (status, text) = run_capture(&mut cmd, app, "strata", Duration::from_secs(3600))?;
-    if let Some(v) = last_json(&text) {
-        if v["ok"] != true {
-            let message = v["error"]["message"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Strata 拒绝了这次启动");
-            return Err(message.to_string());
-        }
-        if v["serving"] == false {
-            return Err(v["message"]
-                .as_str()
-                .unwrap_or("Strata 没有开始服务")
-                .to_string());
-        }
-        let url = v["urls"]
-            .as_array()
-            .and_then(|list| list.first())
-            .and_then(Value::as_str)
-            .or_else(|| v["url"].as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-        if !wait_http(&format!("{url}/v1/models"), 180) {
-            return Err(format!("Strata 已返回，但 {url} 没有响应，看运行日志"));
-        }
-        return Ok(json!({
-            "engine": "strata", "ok": true, "port": port, "url": url,
-            "base": format!("{url}/v1"), "tuned": v["tuned"], "profile": v["profile"],
-        }));
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 Strata 失败：{e}"))?;
+    let sink = Arc::new(Mutex::new(String::new()));
+    if let Some(out) = child.stdout.take() {
+        pipe(out, app.clone(), "strata", sink.clone());
     }
-    if !status.success() {
-        return Err(format!("Strata 启动失败：{}", tail(&text, 600)));
+    if let Some(err) = child.stderr.take() {
+        pipe(err, app.clone(), "strata", sink.clone());
     }
-    if !wait_http(&format!("http://127.0.0.1:{port}/v1/models"), 120) {
-        return Err("Strata 已返回，但端口没有响应，看运行日志".into());
+    if let Some(mut old) = STRATA_CHILD.lock().map_err(|e| e.to_string())?.replace(child) {
+        let _ = old.kill();
+        let _ = old.wait();
     }
-    Ok(json!({
-        "engine": "strata", "ok": true, "port": port,
-        "base": format!("http://127.0.0.1:{port}/v1"),
-    }))
+    // strata launch 会一直挂在前后台等模型服务结束，所以不能等它退出：
+    // 盯着端口 / 就绪日志，一能连上就立刻把地址交给页面
+    let base = format!("http://127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    loop {
+        let text = sink.lock().map(|t| t.clone()).unwrap_or_default();
+        if port_open(port) || text.contains("ready: http") {
+            let v1 = format!("{base}/v1");
+            return Ok(json!({
+                "engine": "strata", "ok": true, "port": port,
+                "url": base.as_str(), "base": v1,
+            }));
+        }
+        let exited = STRATA_CHILD.lock().ok().and_then(|mut guard| match guard.as_mut() {
+            Some(c) => c.try_wait().ok().flatten(),
+            None => None,
+        });
+        if let Some(status) = exited {
+            if let Some(v) = last_json(&text) {
+                if v["ok"] == true {
+                    let url = v["urls"]
+                        .as_array()
+                        .and_then(|list| list.first())
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| base.clone());
+                    let v1 = format!("{url}/v1");
+                    return Ok(json!({
+                        "engine": "strata", "ok": true, "port": port,
+                        "url": url.as_str(), "base": v1,
+                        "tuned": v["tuned"], "profile": v["profile"],
+                    }));
+                }
+                let message = v["error"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Strata 拒绝了这次启动");
+                return Err(message.to_string());
+            }
+            return Err(format!("Strata 启动失败（{status}）：{}", tail_line(&text, 600)));
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "Strata 启动超时（等不到 {base}）：{}",
+                tail_line(&text, 400)
+            ));
+        }
+        thread::sleep(Duration::from_millis(1500));
+    }
 }
 
-fn strata_stop(app: &AppHandle) -> Reply {
+fn strata_stop(ctx: &Ctx, app: &AppHandle) -> Reply {
+    if let Some(mut child) = STRATA_CHILD.lock().ok().and_then(|mut guard| guard.take()) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     if let Some(cli) = strata() {
         let _ = cli.output(&["launch".to_string(), "--stop".to_string()]);
         emit(app, "strata", "已请求停止 Strata 服务。");
     }
-    Ok(strata_info(false))
+    Ok(strata_info(ctx, false))
 }
 
 // ------------------------------------------------------------------ Strata 专用模型（Hugging Face 实际文件清单）
@@ -542,11 +702,14 @@ struct Pack {
     title: &'static str,
     model: &'static str,
     files: &'static [&'static str],
+    vram: u8,
 }
 
 struct Repo {
     repo: &'static str,
     family: &'static str,
+    // 下载表里的分组名（和原版一样按模型家族分组）
+    group: &'static str,
     side: &'static [&'static str],
     packs: &'static [Pack],
 }
@@ -558,7 +721,11 @@ const QWEN4_SIDE: &[&str] = &[
     "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata",
 ];
 
-const MUSE_SIDE: &[&str] = &["mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"];
+// mmproj 是看图组件，dflash 是 Draft-2 草稿层：Strata 启动时缺哪个都会自己下，这里一次下全
+const MUSE_SIDE: &[&str] = &[
+    "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+];
 
 const DSV41_SIDE: &[&str] = &["mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"];
 
@@ -590,6 +757,7 @@ const STRATA_REPOS: &[Repo] = &[
     Repo {
         repo: "strata-engine/Qwen4-35B-A3B-Strata",
         family: "qwen4-35b-a3b",
+        group: "Qwen4-35B-A3B",
         side: QWEN4_SIDE,
         packs: &[
             Pack {
@@ -597,74 +765,86 @@ const STRATA_REPOS: &[Repo] = &[
                 title: "Qwen4-35B-A3B · Balanced（v3）",
                 model: "Balanced",
                 files: &["Qwen4-35B-A3B-Balanced-v3.strata"],
+                vram: 16,
             },
             Pack {
                 id: "qwen4-compact",
                 title: "Qwen4-35B-A3B · Compact（v3）",
                 model: "Compact",
                 files: &["Qwen4-35B-A3B-Compact-v3.strata"],
+                vram: 12,
             },
             Pack {
                 id: "qwen4-ultra",
                 title: "Qwen4-35B-A3B · Ultra",
                 model: "Ultra",
                 files: &["Qwen4-35B-A3B-Ultra.strata"],
+                vram: 24,
             },
         ],
     },
     Repo {
         repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
         family: "glimmer",
+        group: "Muse-Glimmer 1.5 30B",
         side: MUSE_SIDE,
         packs: &[
             Pack {
                 id: "glimmer-iq3_s",
                 title: "Muse-Glimmer 1.5 30B · IQ3_S",
-                model: "IQ3_S",
+                model: "GSQ-RCO-IQ3_S",
                 files: &["Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"],
+                vram: 16,
             },
             Pack {
                 id: "glimmer-iq3_xxs",
                 title: "Muse-Glimmer 1.5 30B · IQ3_XXS",
-                model: "IQ3_XXS",
+                model: "GSQ-RCO-IQ3_XXS",
                 files: &["Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"],
+                vram: 12,
             },
             Pack {
                 id: "glimmer-iq2_s",
                 title: "Muse-Glimmer 1.5 30B · IQ2_S",
-                model: "IQ2_S",
+                model: "GSQ-RCO-IQ2_S",
                 files: &["Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf"],
+                vram: 12,
             },
             Pack {
                 id: "glimmer-iq2_xs",
                 title: "Muse-Glimmer 1.5 30B · IQ2_XS",
-                model: "IQ2_XS",
+                model: "GSQ-RCO-IQ2_XS",
                 files: &["Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"],
+                vram: 12,
             },
         ],
     },
     Repo {
         repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
         family: "deepseek41",
+        group: "DeepSeek-V4.1-Flash",
         side: DSV41_SIDE,
         packs: &[
             Pack {
                 id: "dsv41-iq1_s",
                 title: "DeepSeek-V4.1-Flash · IQ1_S",
-                model: "IQ1_S",
+                model: "GSQ-RCO-IQ1_S",
                 files: DSV41_IQ1_S,
+                vram: 12,
             },
             Pack {
                 id: "dsv41-iq1_m",
                 title: "DeepSeek-V4.1-Flash · IQ1_M",
-                model: "IQ1_M",
+                model: "GSQ-RCO-IQ1_M",
                 files: DSV41_IQ1_M,
+                vram: 16,
             },
             Pack {
                 id: "dsv41-iq2_xxs",
                 title: "DeepSeek-V4.1-Flash · IQ2_XXS",
-                model: "IQ2_XXS",
+                model: "GSQ-RCO-IQ2_XXS",
                 files: DSV41_IQ2_XXS,
+                vram: 24,
             },
         ],
     },
@@ -679,12 +859,6 @@ fn local_name(remote: &str) -> &str {
         "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata" => "Qwen4-35B-A3B-MTP.strata",
         other => other,
     }
-}
-
-fn pack_dir(ctx: &Ctx, repo: &str, id: &str) -> PathBuf {
-    ctx.root
-        .join("strata-models")
-        .join(format!("{}--{id}", repo.replace('/', "--")))
 }
 
 fn file_size(value: &Value) -> u64 {
@@ -703,6 +877,8 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
         }
     }
     let routes = crate::models::routes::Routes::new(ctx)?;
+    let data = strata_data_dir(ctx);
+    let cli = strata();
     let mut items = Vec::new();
     for repo in STRATA_REPOS {
         let (response, _) = routes.fetch(
@@ -735,7 +911,8 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                     "sha256": found.and_then(|f| f["lfs"]["sha256"].as_str()),
                 }));
             }
-            let dir = pack_dir(ctx, repo.repo, pack.id);
+            // 文件要放进 Strata 自己认的文件夹，它启动时才按家族 + 型号找得到
+            let dir = strata_folder(cli.as_ref(), &data, repo.family, pack.model);
             let installed = complete
                 && files.iter().all(|f| {
                     let path = dir.join(f["local"].as_str().unwrap_or_default());
@@ -747,13 +924,16 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                 "id": pack.id,
                 "repo": repo.repo,
                 "family": repo.family,
+                "group": repo.group,
                 "model": pack.model,
                 "title": pack.title,
+                "vram": pack.vram,
                 "bytes": bytes,
                 "files": files,
                 "incomplete": !complete,
                 "installed": installed,
                 "dir": dir,
+                "data_dir": data,
             }));
         }
     }
@@ -801,6 +981,7 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
             }
             jobs.insert(job.clone(), flag.clone());
         }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let result = crate::models::fetch_files(
             ctx,
             &repo,
@@ -813,7 +994,20 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
             },
         );
         JOBS.lock().map_err(|e| e.to_string())?.remove(&job);
-        let _ = app.emit("download-progress", json!({"id": job, "status": "reset"}));
+        // 暂停后盘上留下 .part，下次点下载会接着续传：界面停在「已暂停」而不是静默消失
+        let paused = flag.load(Ordering::Relaxed);
+        let _ = app.emit(
+            "download-progress",
+            if paused {
+                json!({"id": job, "status": "cancelled"})
+            } else {
+                json!({"id": job, "status": "reset"})
+            },
+        );
+        *CATALOG.lock().map_err(|e| e.to_string())? = None;
+        if paused {
+            return Err("已暂停下载，再点下载会接着续传".into());
+        }
         downloaded = result?;
     }
     // 仓库名和 Strata 的本地名不一样时改回后者
@@ -842,8 +1036,16 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
 }
 
 pub(crate) fn cancel_job(id: &str) -> Reply {
-    if let Some(flag) = JOBS.lock().map_err(|e| e.to_string())?.get(id) {
+    let mut jobs = JOBS.lock().map_err(|e| e.to_string())?;
+    if let Some(flag) = jobs.get(id) {
         flag.store(true, Ordering::Relaxed);
+        return Ok(Value::Null);
+    }
+    // 界面上只有一条专用模型下载：id 对不上时把正在跑的都停掉，别让「暂停」点空
+    for (key, flag) in jobs.iter() {
+        if key.ends_with(id) || id.ends_with(key.as_str()) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
     Ok(Value::Null)
 }
@@ -1031,6 +1233,13 @@ fn install_mag(ctx: &Ctx, app: &AppHandle) -> Reply {
     fs::rename(&staging, &target).map_err(|e| format!("把安装包放到 {target:?} 失败：{e}"))?;
     fs::write(root.join("current"), &version).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&archive);
+    // 以磁盘上的实际文件为准：这里找不到命令就是没装成，不能只报「完成」
+    if mag_exe().is_none() {
+        return Err(format!(
+            "Magnitude 安装包已解开，但没有找到 {exe_name}（{}）",
+            target.display()
+        ));
+    }
     emit(app, "magnitude", format!("Magnitude {version} 安装完成。"));
     Ok(mag_info(true))
 }
@@ -1093,7 +1302,7 @@ fn mag_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         }
         if let Ok(Some(_)) = child.try_wait() {
             let text = sink.lock().map(|b| b.clone()).unwrap_or_default();
-            return Err(format!("Magnitude 启动后立刻退出了：{}", tail(&text, 500)));
+            return Err(format!("Magnitude 启动后立刻退出了：{}", tail_line(&text, 500)));
         }
         if Instant::now() >= until {
             let _ = child.kill();
@@ -1101,7 +1310,7 @@ fn mag_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
             let text = sink.lock().map(|b| b.clone()).unwrap_or_default();
             return Err(format!(
                 "Magnitude 启动超时，{port} 端口没有起来：{}",
-                tail(&text, 500)
+                tail_line(&text, 500)
             ));
         }
         thread::sleep(Duration::from_millis(600));
@@ -1189,8 +1398,8 @@ fn mag_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
 
 // ------------------------------------------------------------------ 命令入口
 
-fn status(refresh: bool) -> Value {
-    json!({"strata": strata_info(refresh), "magnitude": mag_info(refresh)})
+fn status(ctx: &Ctx, refresh: bool) -> Value {
+    json!({"strata": strata_info(ctx, refresh), "magnitude": mag_info(refresh)})
 }
 
 fn install(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
@@ -1207,26 +1416,26 @@ fn run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     }
 }
 
-fn stop(app: &AppHandle, a: &Value) -> Reply {
+fn stop(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     match a["engine"].as_str().unwrap_or("strata") {
         "magnitude" => {
             mag_stop();
             Ok(json!({"magnitude": mag_info(false)}))
         }
-        _ => strata_stop(app),
+        _ => strata_stop(ctx, app),
     }
 }
 
 pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Option<Reply> {
     Some(match cmd {
-        "accel_info" => Ok(status(false)),
-        "accel_check" => Ok(status(true)),
+        "accel_info" => Ok(status(ctx, false)),
+        "accel_check" => Ok(status(ctx, true)),
         "accel_install" => install(ctx, app, a),
         "accel_models" => catalog(ctx, a["refresh"] == true),
         "accel_download" => download(ctx, app, a),
         "accel_cancel" => cancel(a),
         "accel_run" => run(ctx, app, a),
-        "accel_stop" => stop(app, a),
+        "accel_stop" => stop(ctx, app, a),
         "accel_status" => Ok(json!({
             "strata": strata()
                 .map(|c| strata_running(&c))
