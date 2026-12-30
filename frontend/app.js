@@ -656,12 +656,15 @@ function accelPacksHtml() {
     ? '<span style="color:var(--red-ink)">清单里缺少文件，暂不能下载</span>'
     : cur.installed
       ? `已下载到 ${esc(cur.dir)}`
-      : `需要 ${fmtGB(cur.bytes)}，下载完自动用 Strata 运行`;
+      : cur.cached
+        ? `本机已有同款文件，会直接搬进 ${esc(cur.dir)}，只补缺的几个`
+        : `需要 ${fmtGB(cur.bytes)}，下载完自动用 Strata 运行`;
+  const act = cur.installed ? '用 Strata 运行这个模型' : cur.cached ? '搬到 Strata 目录并运行' : '下载并运行';
   return `<select class="input accel-sel" data-change="accelPack" aria-label="Strata 专用模型">
       ${groups.map((g) => `<optgroup label="${esc(g.label)}">${g.items.map((x) => `<option value="${esc(x.id)}" ${x.id === cur.id ? 'selected' : ''}>${esc(label(x))}</option>`).join('')}</optgroup>`).join('')}
     </select>
     ${active ? `<div data-dl="${esc(id)}">${dlHtml(p)}</div>` : ''}
-    <button class="btn block ${cur.installed ? '' : 'primary'}" data-act="${cur.installed ? 'accelRun' : 'accelDownloadRun'}" data-engine="strata" data-id="${esc(cur.id)}" data-family="${esc(cur.family)}" data-model="${esc(cur.model)}" ${cur.incomplete || S.accelRun ? 'disabled' : ''}>${cur.installed ? '用 Strata 运行这个模型' : '下载并运行'}</button>
+    <button class="btn block ${cur.installed ? '' : 'primary'}" data-act="${cur.installed ? 'accelRun' : 'accelDownloadRun'}" data-engine="strata" data-id="${esc(cur.id)}" data-family="${esc(cur.family)}" data-model="${esc(cur.model)}" ${cur.incomplete || S.accelRun ? 'disabled' : ''}>${act}</button>
     <div class="muted" style="font-size:12px">${note}</div>`;
 }
 // 运行页当前选中的 Strata 专用模型（选项值是 strata|<id>）

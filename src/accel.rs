@@ -861,6 +861,13 @@ fn local_name(remote: &str) -> &str {
     }
 }
 
+// 老版本落盘的位置：<数据目录>/strata-models/<仓库>--<包>
+fn pack_cache_dir(ctx: &Ctx, repo: &str, id: &str) -> PathBuf {
+    ctx.root
+        .join("strata-models")
+        .join(format!("{}--{id}", repo.replace('/', "--")))
+}
+
 fn file_size(value: &Value) -> u64 {
     value["size"]
         .as_u64()
@@ -920,6 +927,16 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                         && path.metadata().map(|m| m.len()).unwrap_or(0)
                             == f["bytes"].as_u64().unwrap_or(0)
                 });
+            // 老版本把专用模型放在我们自己的 strata-models 下；这里顺便看一眼，
+            // 有的话下载时直接搬进 Strata 目录，不用再下一遍
+            let cache = pack_cache_dir(ctx, repo.repo, pack.id);
+            let cached = complete
+                && files.iter().all(|f| {
+                    let path = cache.join(f["local"].as_str().unwrap_or_default());
+                    path.is_file()
+                        && path.metadata().map(|m| m.len()).unwrap_or(0)
+                            == f["bytes"].as_u64().unwrap_or(0)
+                });
             items.push(json!({
                 "id": pack.id,
                 "repo": repo.repo,
@@ -932,6 +949,7 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                 "files": files,
                 "incomplete": !complete,
                 "installed": installed,
+                "cached": cached,
                 "dir": dir,
                 "data_dir": data,
             }));
@@ -960,14 +978,27 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         .cloned()
         .ok_or("模型文件清单无效")?;
     let job = format!("accel:strata:{id}");
-    // 已经按本地名落好的文件不重下；剩下的一起交给模型层的下载器
+    // 已经按本地名落好的文件不重下；老目录里同名的也直接搬过来，剩下的一起交给模型层的下载器
+    let cache = pack_cache_dir(ctx, &repo, id);
     let mut pending: Vec<Value> = Vec::new();
     for file in &files {
         let local = local_name(file["name"].as_str().unwrap_or_default());
-        let path = dir.join(local);
-        let done = path.is_file()
-            && path.metadata().map(|m| m.len()).unwrap_or(0) == file["bytes"].as_u64().unwrap_or(0);
-        if !done {
+        let size = file["bytes"].as_u64().unwrap_or(0);
+        let path = dir.join(&local);
+        let done =
+            path.is_file() && path.metadata().map(|m| m.len()).unwrap_or(0) == size;
+        if done {
+            continue;
+        }
+        let old = cache.join(&local);
+        let reusable = old.is_file() && old.metadata().map(|m| m.len()).unwrap_or(0) == size;
+        if reusable {
+            if fs::create_dir_all(&dir).is_err() || fs::rename(&old, &path).is_err() {
+                pending.push(file.clone());
+            } else {
+                emit(app, "strata", format!("已把本机已有的 {local} 搬进 Strata 模型目录"));
+            }
+        } else {
             pending.push(file.clone());
         }
     }
