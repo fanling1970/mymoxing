@@ -31,12 +31,16 @@ static STRATA_LATEST: LazyLock<Mutex<Option<(Instant, Option<String>)>>> =
     LazyLock::new(|| Mutex::new(None));
 static MAG_LATEST: LazyLock<Mutex<Option<(Instant, Option<String>)>>> =
     LazyLock::new(|| Mutex::new(None));
-static CATALOG: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
+// 清单缓存带上数据目录：设置里换了模型目录，缓存立刻作废
+static CATALOG: LazyLock<Mutex<Option<(Instant, PathBuf, Value)>>> =
+    LazyLock::new(|| Mutex::new(None));
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 // 家族 + 型号 => Strata 的数据目录里对应的文件夹（每组只问一次 CLI）
 static FOLDERS: LazyLock<Mutex<HashMap<String, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+// `strata models explain` 只有较新的 CLI 有：问一次，不支持就不再问
+static EXPLAIN: LazyLock<Mutex<Option<bool>>> = LazyLock::new(|| Mutex::new(None));
 // strata launch 会一直挂在前台跟着模型服务，句柄留着，停止时一起收拾
 static STRATA_CHILD: LazyLock<Mutex<Option<Child>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -376,39 +380,45 @@ fn strata() -> Option<Strata> {
         })
 }
 
-// Strata 自己的模型目录：桌面版把用户选的文件夹记在 app-settings.json 里，
-// 没设置时用我们自己的数据目录（启动时再用 --data-dir 明确告诉它，两边始终一致）
-fn strata_data_dir(ctx: &Ctx) -> PathBuf {
-    if let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let file = base.join("Strata").join("app-settings.json");
-        if let Ok(text) = fs::read_to_string(&file) {
-            if let Some(dir) = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v["data_dir"].as_str().map(str::trim).map(PathBuf::from))
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                return dir;
-            }
-        }
-    }
-    // 没设置过时放在设置里的模型目录下面（和原版一样是 <模型目录>/strata）
-    let models = ctx
-        .settings()
+// 设置里的模型目录：和「模型」页下载的普通模型同一个根
+fn models_dir(ctx: &Ctx) -> PathBuf {
+    ctx.settings()
         .ok()
         .and_then(|s| s["models_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| ctx.root.join("models"));
-    models.join("strata")
+        .unwrap_or_else(|| ctx.root.join("models"))
 }
 
-// `strata models explain <型号> --family <家族> --output json` 是官方给机器读的口径，
+// Strata 的数据目录跟在设置里的模型目录下面：<模型目录>/strata，它自己再按
+// <数据目录>/models/<家族> 放文件（下载和启动都用 --data-dir 明确告诉它，两边始终一致）。
+// 这里不读 Strata 桌面版 app-settings.json 里记的 data_dir：那是它自己上次选的文件夹，
+// 用户在我们这里把模型目录改到别的盘以后，它会照旧往老地方下，模型目录里就找不到文件。
+fn strata_data_dir(ctx: &Ctx) -> PathBuf {
+    models_dir(ctx).join("strata")
+}
+
+// 上一版跟着 Strata 桌面版记的 data_dir 走，文件落在了那里：只用来找旧文件，不再往那里写
+fn strata_recorded_dir() -> Option<PathBuf> {
+    let base = env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let text = fs::read_to_string(base.join("Strata").join("app-settings.json")).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()?
+        .get("data_dir")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+// `strata models explain <型号> --family <家族> --output json` 是较新 CLI 给机器读的口径，
 // 里面直接给出一族模型在本机应该放在哪个文件夹（不同家族的命名规则不一样）
 fn strata_folder(cli: Option<&Strata>, data: &Path, family: &str, model: &str) -> PathBuf {
     let key = format!("{}\u{1}{family}\u{1}{model}", data.display());
     if let Some(dir) = FOLDERS.lock().ok().and_then(|m| m.get(&key).cloned()) {
         return dir;
     }
+    let unsupported = EXPLAIN.lock().map(|v| *v == Some(false)).unwrap_or(true);
     let mut dir = None;
-    if let Some(cli) = cli {
+    if let Some(cli) = cli.filter(|_| !unsupported) {
         if let Some(v) = cli.json(&[
             "models".to_string(),
             "explain".to_string(),
@@ -427,15 +437,13 @@ fn strata_folder(cli: Option<&Strata>, data: &Path, family: &str, model: &str) -
                 }
             }
         }
-    }
-    // 没装 Strata 时按已知规则兜底：成包的家族按包名分文件夹，其余按家族分文件夹
-    let dir = dir.unwrap_or_else(|| {
-        if family == "glimmer" || family == "deepseek41" {
-            data.join("models").join(format!("{family}-{model}"))
-        } else {
-            data.join("models").join(family)
+        if let Ok(mut flag) = EXPLAIN.lock() {
+            *flag = Some(dir.is_some());
         }
-    });
+    }
+    // 没装 Strata（或 CLI 没有 explain）时按官方规则兜底：<数据目录>/models/<家族>
+    // （glimmer、deepseek41、qwen4-35b-a3b 都是这一条，见 strata_control 里各家族的 FAMILY）
+    let dir = dir.unwrap_or_else(|| data.join("models").join(family));
     if let Ok(mut map) = FOLDERS.lock() {
         map.insert(key, dir.clone());
     }
@@ -569,8 +577,9 @@ fn install_strata(ctx: &Ctx, app: &AppHandle) -> Reply {
         format!("安装脚本已结束，已找到 {}", cli.path),
     );
     *STRATA_LATEST.lock().unwrap() = None;
-    // 装好后清单缓存作废：目标文件夹可能刚变（新版本换了目录规则）
+    // 装好后清单缓存作废：目标文件夹和 CLI 的能力可能都变了（新版本换了目录规则）
     *CATALOG.lock().unwrap() = None;
+    *EXPLAIN.lock().unwrap() = None;
     if let Ok(mut map) = FOLDERS.lock() {
         map.clear();
     }
@@ -583,7 +592,27 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     let mut args: Vec<String> = vec!["launch".into()];
     let family = a["family"].as_str().filter(|s| !s.is_empty());
     let model = a["model"].as_str().filter(|s| !s.is_empty());
+    // 文件还在旧目录（上一版的 strata-models、Strata 桌面版的 data_dir，或用户自己搬进
+    // 模型目录的官方目录）里时，先改名归位到 Strata 认的文件夹；跨盘搬不动就把主文件
+    // 路径交给 --model-path 原地读，绝不复制几十 GB
+    let mut stray = None;
     if let (Some(family), Some(model)) = (family, model) {
+        if let Some((repo, pack)) = find_pack(family, model) {
+            let target = strata_folder(Some(&cli), &data, family, model);
+            stray = adopt_pack(ctx, repo, pack, &target);
+            if stray.is_none() && pack_main_file(pack, &target).is_some() {
+                emit(app, "strata", format!("模型文件已就位：{}", target.display()));
+            }
+        }
+    }
+    if let Some(path) = stray {
+        emit(
+            app,
+            "strata",
+            format!("模型不在 Strata 的文件夹里，直接按路径启动：{}", path.display()),
+        );
+        args.extend(["--model-path".into(), path.display().to_string()]);
+    } else if let (Some(family), Some(model)) = (family, model) {
         // 专用模型按家族 + 型号启动：Strata 到自己数据目录的对应文件夹里取文件
         args.extend(["--model".into(), model.into(), "--family".into(), family.into()]);
     } else if let Some(path) = a["path"].as_str().filter(|s| !s.is_empty()) {
@@ -753,7 +782,7 @@ const DSV41_IQ2_XXS: &[&str] = &[
     "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00005.gguf",
 ];
 
-const STRATA_REPOS: &[Repo] = &[
+static STRATA_REPOS: &[Repo] = &[
     Repo {
         repo: "strata-engine/Qwen4-35B-A3B-Strata",
         family: "qwen4-35b-a3b",
@@ -861,11 +890,161 @@ fn local_name(remote: &str) -> &str {
     }
 }
 
-// 老版本落盘的位置：<数据目录>/strata-models/<仓库>--<包>
-fn pack_cache_dir(ctx: &Ctx, repo: &str, id: &str) -> PathBuf {
-    ctx.root
-        .join("strata-models")
-        .join(format!("{}--{id}", repo.replace('/', "--")))
+// 一个包可能落在哪些文件夹：第一项是新位置（Strata 的文件夹规则），后面是旧版本落过盘的地方
+// 和用户把官方下载的 models 目录手动搬进模型目录的情况
+fn pack_dirs(ctx: &Ctx, repo: &Repo, pack: &Pack, target: &Path) -> Vec<PathBuf> {
+    let data = strata_data_dir(ctx);
+    let tag = format!("{}--{}", repo.repo.replace('/', "--"), pack.id);
+    let mut bases = vec![models_dir(ctx), data.clone(), ctx.root.join("strata-models")];
+    // 上一版跟着 Strata 桌面版的 data_dir 走，文件落在这里
+    if let Some(old) = strata_recorded_dir() {
+        if old != data {
+            bases.push(old);
+        }
+    }
+    let mut dirs = vec![target.to_path_buf()];
+    for base in bases {
+        for dir in [
+            // 直接把文件散放在这个根目录（用户手动搬过来时最常见的放法）
+            base.clone(),
+            // 官方布局：<根>/models/<家族>；旧兜底规则：<根>/models/<家族>-<型号>
+            base.join("models").join(repo.family),
+            base.join("models").join(format!("{}-{}", repo.family, pack.model)),
+            // 上一版落盘的位置：<根>/models/<仓库>--<包> 和 <根>/strata-models/<仓库>--<包>
+            base.join("models").join(&tag),
+            base.join(&tag),
+            // 用户直接把官方下载的家族文件夹放进模型目录
+            base.join(repo.family),
+        ] {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+fn find_pack(family: &str, model: &str) -> Option<(&'static Repo, &'static Pack)> {
+    STRATA_REPOS.iter().find_map(|repo| {
+        (repo.family == family)
+            .then(|| repo.packs.iter().find(|p| p.model == model).map(|p| (repo, p)))
+            .flatten()
+    })
+}
+
+fn pack_main_file(pack: &Pack, dir: &Path) -> Option<PathBuf> {
+    for &name in pack.files {
+        for candidate in [dir.join(local_name(name)), dir.join(name)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+// mmproj / dflash 这类配套文件官方可能下的是别的量化版本：同前缀的 .gguf 也算，不卡大小
+fn companion_in(dir: &Path, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(prefix) = ["mmproj-", "dflash-"]
+        .into_iter()
+        .find(|p| lower.starts_with(*p))
+    else {
+        return false;
+    };
+    let Ok(read) = fs::read_dir(dir) else {
+        return false;
+    };
+    read.flatten().any(|entry| {
+        let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        file.starts_with(prefix) && file.ends_with(".gguf")
+    })
+}
+
+// 仓库里的名字和 Strata 的规范名不一样（Qwen4 的 v3 包、MTP），两个名字都认；
+// 大小读不到时只要求文件在
+fn file_matches(dir: &Path, remote: &str, local: &str, bytes: u64) -> bool {
+    let sized = |name: &str| {
+        let path = dir.join(name);
+        path.is_file()
+            && (bytes == 0 || path.metadata().map(|m| m.len()).unwrap_or(0) == bytes)
+    };
+    sized(local) || (local != remote && sized(remote)) || companion_in(dir, remote)
+}
+
+fn complete_in(dir: &Path, files: &[Value]) -> bool {
+    files.iter().all(|f| {
+        let remote = f["name"].as_str().unwrap_or_default();
+        let local = f["local"].as_str().unwrap_or(remote);
+        file_matches(dir, remote, local, f["bytes"].as_u64().unwrap_or(0))
+    })
+}
+
+// 只认自家下载器留下的续传文件：<名字>.<40 位版本号>.part（和它的 .etag），
+// 别的工具的 <名字>.part 搬过来也没法续传，留着不动
+fn is_own_part(name: &str, base: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(base)
+        .and_then(|r| r.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let rev = rest
+        .strip_suffix(".part.etag")
+        .or_else(|| rest.strip_suffix(".part"));
+    rev.is_some_and(|rev| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// 把旧位置里的同名文件（连自家没下完的 .part 一起）改名搬进新目录：同一块盘上只是改目录项，
+// 跨盘会直接失败，由调用方决定重新下载还是原地使用
+fn adopt_file(from: &Path, to: &Path, names: &[&str]) -> bool {
+    let Ok(read) = fs::read_dir(from) else {
+        return false;
+    };
+    let mut moved = false;
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !names.iter().any(|n| name == *n || is_own_part(name, n)) {
+            continue;
+        }
+        if fs::rename(&path, to.join(name)).is_err() {
+            return moved;
+        }
+        moved = true;
+    }
+    moved
+}
+
+// 主文件和同目录的配套文件一起改名搬进 Strata 认的文件夹；搬不动就返回主文件原路径，
+// 由调用方交给 --model-path 原地读（不复制几十 GB）
+fn adopt_pack(ctx: &Ctx, repo: &Repo, pack: &Pack, target: &Path) -> Option<PathBuf> {
+    for dir in pack_dirs(ctx, repo, pack, target) {
+        if dir.as_path() == target {
+            continue;
+        }
+        let Some(main) = pack_main_file(pack, &dir) else {
+            continue;
+        };
+        if fs::create_dir_all(target).is_err() {
+            return Some(main);
+        }
+        for &name in pack.files.iter().chain(repo.side.iter()) {
+            // 仓库名和规范名都认：文件可能是官方按仓库名下的
+            adopt_file(&dir, target, &[local_name(name), name]);
+        }
+        return if target.join(local_name(pack.files[0])).is_file() {
+            None
+        } else {
+            Some(main)
+        };
+    }
+    None
 }
 
 fn file_size(value: &Value) -> u64 {
@@ -876,15 +1055,15 @@ fn file_size(value: &Value) -> u64 {
 }
 
 fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
+    let data = strata_data_dir(ctx);
     if !refresh {
-        if let Some((at, v)) = &*CATALOG.lock().unwrap() {
-            if at.elapsed() < Duration::from_secs(600) {
+        if let Some((at, dir, v)) = &*CATALOG.lock().unwrap() {
+            if at.elapsed() < Duration::from_secs(600) && dir == &data {
                 return Ok(v.clone());
             }
         }
     }
     let routes = crate::models::routes::Routes::new(ctx)?;
-    let data = strata_data_dir(ctx);
     let cli = strata();
     let mut items = Vec::new();
     for repo in STRATA_REPOS {
@@ -918,25 +1097,17 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                     "sha256": found.and_then(|f| f["lfs"]["sha256"].as_str()),
                 }));
             }
-            // 文件要放进 Strata 自己认的文件夹，它启动时才按家族 + 型号找得到
-            let dir = strata_folder(cli.as_ref(), &data, repo.family, pack.model);
-            let installed = complete
-                && files.iter().all(|f| {
-                    let path = dir.join(f["local"].as_str().unwrap_or_default());
-                    path.is_file()
-                        && path.metadata().map(|m| m.len()).unwrap_or(0)
-                            == f["bytes"].as_u64().unwrap_or(0)
-                });
-            // 老版本把专用模型放在我们自己的 strata-models 下；这里顺便看一眼，
-            // 有的话下载时直接搬进 Strata 目录，不用再下一遍
-            let cache = pack_cache_dir(ctx, repo.repo, pack.id);
-            let cached = complete
-                && files.iter().all(|f| {
-                    let path = cache.join(f["local"].as_str().unwrap_or_default());
-                    path.is_file()
-                        && path.metadata().map(|m| m.len()).unwrap_or(0)
-                            == f["bytes"].as_u64().unwrap_or(0)
-                });
+            // 文件要放进 Strata 自己认的文件夹（<数据目录>/models/<家族>），它启动时才找得到。
+            // 已经下在旧目录里的也算「已下载」：运行时自动归位，不用再下一遍。
+            // 只看主模型文件：mmproj / dflash 这类配套文件缺了，Strata 启动时会自己补，
+            // 不能因为少了它们就把用户的模型判成「没下过」（官方原版下载的目录也未必有）
+            let target = strata_folder(cli.as_ref(), &data, repo.family, pack.model);
+            let main = &files[..pack.files.len()];
+            let found = pack_dirs(ctx, repo, pack, &target)
+                .into_iter()
+                .find(|dir| complete_in(dir, main));
+            let installed = complete && found.is_some();
+            let cached = found.as_ref().is_some_and(|dir| dir != &target);
             items.push(json!({
                 "id": pack.id,
                 "repo": repo.repo,
@@ -950,13 +1121,14 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                 "incomplete": !complete,
                 "installed": installed,
                 "cached": cached,
-                "dir": dir,
+                "dir": found.unwrap_or_else(|| target.clone()),
+                "target": target,
                 "data_dir": data,
             }));
         }
     }
     let value = json!(items);
-    *CATALOG.lock().unwrap() = Some((Instant::now(), value.clone()));
+    *CATALOG.lock().unwrap() = Some((Instant::now(), data, value.clone()));
     Ok(value)
 }
 
@@ -972,34 +1144,53 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         return Err("这个模型的文件清单不完整，稍后再试".into());
     }
     let repo = item["repo"].as_str().ok_or("模型仓库无效")?.to_string();
-    let dir = PathBuf::from(item["dir"].as_str().ok_or("模型目录无效")?);
+    let family = item["family"].as_str().ok_or("模型家族无效")?;
+    let model = item["model"].as_str().ok_or("模型型号无效")?;
+    let Some((pack_repo, pack)) = find_pack(family, model) else {
+        return Err("没有这个专用模型".into());
+    };
+    // 新文件一律落在设置里模型目录下面的 Strata 文件夹（<模型目录>/strata/models/<家族>）
+    let target = PathBuf::from(item["target"].as_str().ok_or("模型目录无效")?);
+    let dir = target.clone();
+    let sources: Vec<PathBuf> = pack_dirs(ctx, pack_repo, pack, &target)
+        .into_iter()
+        .filter(|d| d != &target)
+        .collect();
     let files: Vec<Value> = item["files"]
         .as_array()
         .cloned()
         .ok_or("模型文件清单无效")?;
     let job = format!("accel:strata:{id}");
-    // 已经按本地名落好的文件不重下；老目录里同名的也直接搬过来，剩下的一起交给模型层的下载器
-    let cache = pack_cache_dir(ctx, &repo, id);
+    // 已经按本地名落好的文件不重下；旧目录里同名的（含没下完的 .part）改名搬过来，
+    // 剩下的一起交给模型层的下载器。跨盘改名会失败，那样就按缺的重新下
     let mut pending: Vec<Value> = Vec::new();
     for file in &files {
-        let local = local_name(file["name"].as_str().unwrap_or_default());
+        let remote = file["name"].as_str().unwrap_or_default();
+        let local = local_name(remote);
         let size = file["bytes"].as_u64().unwrap_or(0);
-        let path = dir.join(&local);
-        let done =
-            path.is_file() && path.metadata().map(|m| m.len()).unwrap_or(0) == size;
-        if done {
+        if file_matches(&target, remote, local, size) {
             continue;
         }
-        let old = cache.join(&local);
-        let reusable = old.is_file() && old.metadata().map(|m| m.len()).unwrap_or(0) == size;
-        if reusable {
-            if fs::create_dir_all(&dir).is_err() || fs::rename(&old, &path).is_err() {
-                pending.push(file.clone());
-            } else {
-                emit(app, "strata", format!("已把本机已有的 {local} 搬进 Strata 模型目录"));
-            }
+        let short = if local == remote {
+            vec![remote]
         } else {
+            vec![local, remote]
+        };
+        let from = sources
+            .iter()
+            .find(|source| file_matches(source.as_path(), remote, local, size));
+        let Some(from) = from else {
             pending.push(file.clone());
+            continue;
+        };
+        if fs::create_dir_all(&target).is_err() || !adopt_file(from, &target, &short) {
+            pending.push(file.clone());
+        } else {
+            emit(
+                app,
+                "strata",
+                format!("已把 {} 里已有的 {local} 搬进 Strata 模型目录", from.display()),
+            );
         }
     }
     let mut downloaded = Vec::new();
@@ -1012,7 +1203,14 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
             }
             jobs.insert(job.clone(), flag.clone());
         }
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        // 旧目录里没下完的 .part 也搬过来，接着续传而不是从头再来
+        for file in &pending {
+            let remote = file["name"].as_str().unwrap_or_default();
+            for source in &sources {
+                adopt_file(source, &target, &[remote]);
+            }
+        }
         let result = crate::models::fetch_files(
             ctx,
             &repo,
@@ -1475,4 +1673,80 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Option<Reply>
         })),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strata_files_live_under_the_configured_model_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().join("state")).unwrap();
+        let models = tmp.path().join("AI-Models");
+        ctx.write(
+            "settings",
+            &json!({"models_dir": models.display().to_string()}),
+        )
+        .unwrap();
+        let data = strata_data_dir(&ctx);
+        assert_eq!(data, models.join("strata"));
+        // 没装 CLI 时按官方规则落盘：<数据目录>/models/<家族>
+        assert_eq!(
+            strata_folder(None, &data, "glimmer", "GSQ-RCO-IQ2_XS"),
+            data.join("models").join("glimmer")
+        );
+    }
+
+    #[test]
+    fn files_downloaded_to_the_old_layout_are_reused_not_redownloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().join("state")).unwrap();
+        let repo = &STRATA_REPOS[1];
+        let pack = &repo.packs[0];
+        // 上一版的位置：<数据目录>/strata-models/<仓库>--<包>
+        let old = ctx
+            .root
+            .join("strata-models")
+            .join(format!("{}--{}", repo.repo.replace('/', "--"), pack.id));
+        fs::create_dir_all(&old).unwrap();
+        let mut files = Vec::new();
+        for name in pack.files.iter().chain(repo.side.iter()) {
+            fs::write(old.join(name), b"x").unwrap();
+            files.push(json!({"name": name, "local": local_name(name), "bytes": 1}));
+        }
+        let target = strata_data_dir(&ctx).join("models").join(repo.family);
+        assert!(!complete_in(&target, &files));
+        assert!(pack_dirs(&ctx, repo, pack, &target)
+            .iter()
+            .any(|dir| complete_in(dir, &files)));
+        // 运行时归位：同盘只是改名，归位后 Strata 按家族 + 型号就能找到
+        assert!(adopt_pack(&ctx, repo, pack, &target).is_none());
+        assert!(pack_main_file(pack, &target).is_some());
+    }
+
+    #[test]
+    fn repository_names_and_official_sidecars_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        // 仓库里的名字和 Strata 的规范名不一样（Qwen4 的 v3 包）
+        fs::write(dir.path().join("Qwen4-35B-A3B-Balanced-v3.strata"), b"x").unwrap();
+        assert!(file_matches(
+            dir.path(),
+            "Qwen4-35B-A3B-Balanced-v3.strata",
+            "Qwen4-35B-A3B-Balanced.strata",
+            1
+        ));
+        // 配套文件官方可能下成别的量化版本：同前缀也算，不卡大小
+        fs::write(
+            dir.path().join("mmproj-Muse-Glimmer-1.5-30B-F16.gguf"),
+            b"x",
+        )
+        .unwrap();
+        assert!(file_matches(
+            dir.path(),
+            "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            999
+        ));
+    }
 }

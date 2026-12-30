@@ -655,11 +655,11 @@ function accelPacksHtml() {
   const note = cur.incomplete
     ? '<span style="color:var(--red-ink)">清单里缺少文件，暂不能下载</span>'
     : cur.installed
-      ? `已下载到 ${esc(cur.dir)}`
-      : cur.cached
-        ? `本机已有同款文件，会直接搬进 ${esc(cur.dir)}，只补缺的几个`
-        : `需要 ${fmtGB(cur.bytes)}，下载完自动用 Strata 运行`;
-  const act = cur.installed ? '用 Strata 运行这个模型' : cur.cached ? '搬到 Strata 目录并运行' : '下载并运行';
+      ? cur.cached
+        ? `本机已有（${esc(cur.dir)}），运行时会自动搬进 ${esc(cur.target)}`
+        : `已下载到 ${esc(cur.dir)}`
+      : `需要 ${fmtGB(cur.bytes)}，下载完自动用 Strata 运行`;
+  const act = cur.installed ? '用 Strata 运行这个模型' : '下载并运行';
   return `<select class="input accel-sel" data-change="accelPack" aria-label="Strata 专用模型">
       ${groups.map((g) => `<optgroup label="${esc(g.label)}">${g.items.map((x) => `<option value="${esc(x.id)}" ${x.id === cur.id ? 'selected' : ''}>${esc(label(x))}</option>`).join('')}</optgroup>`).join('')}
     </select>
@@ -1951,6 +1951,8 @@ const actions = {
     S.catalog = null;
     S.local = null;
     S.scanned = false;
+    // 模型目录换了，Strata 专用模型的「已下载/放哪」也要按新目录重算
+    S.accelModels = undefined;
     toast(warn || '设置已保存', warn ? 6000 : 2600);
     loadOverview(false);
     render();
