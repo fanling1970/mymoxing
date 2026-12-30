@@ -22,7 +22,8 @@ use std::{
 use tauri::{AppHandle, Emitter};
 
 const STRATA_REPO: &str = "Niko1221/Strata";
-const STRATA_PORT: u16 = 8080;
+// 和官方运行页显示的地址一致：Strata 服务默认起在 18000（官方用它避开 8080 上常见的冲突）
+const STRATA_PORT: u16 = 18000;
 const MAG_ORIGIN: &str = "https://magnitude.dev";
 const MAG_PORT: u16 = 10100;
 const UA: &str = "mymoxing/1.0";
@@ -47,6 +48,8 @@ static STRATA_CHILD: LazyLock<Mutex<Option<Child>>> = LazyLock::new(|| Mutex::ne
 static STRATA_NOW: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
 // 本程序启动时选的端口：CLI 里同时列出几个实例时，状态只看自己这一个
 static STRATA_PORT_HINT: LazyLock<Mutex<Option<u16>>> = LazyLock::new(|| Mutex::new(None));
+// 这次启动有没有让 Strata 带看图（--vision on/off）：对话页据此决定能不能发图片
+static STRATA_VISION: LazyLock<Mutex<Option<bool>>> = LazyLock::new(|| Mutex::new(None));
 
 // ------------------------------------------------------------------ 通用
 
@@ -555,6 +558,13 @@ fn read_strata_status(cli: &Strata) -> Value {
         Some(loaded) => loaded,
         None => matches!(state.as_str(), "ready" | "running") && port_open(port),
     };
+    // 看图：CLI 自己报的优先（外部启动的实例），否则用这次启动时给的选择；
+    // 两者都不知道时按 Strata 的默认（有看图组件就开）
+    let vision = first["vision"]
+        .as_bool()
+        .or_else(|| first["settings"]["vision"].as_bool())
+        .or_else(|| STRATA_VISION.lock().ok().and_then(|v| *v))
+        .unwrap_or(true);
     json!({
         "running": true,
         "ready": ready,
@@ -563,6 +573,7 @@ fn read_strata_status(cli: &Strata) -> Value {
         "url": url,
         "base": base,
         "state": state,
+        "vision": vision,
         "model": probe
             .map(|(id, _)| id)
             .or_else(|| first["name"].as_str().map(str::to_string)),
@@ -713,8 +724,28 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         .map(str::to_string)
         .unwrap_or_else(|| data.display().to_string());
     args.extend(["--data-dir".into(), dir]);
+    // 上下文长度：官方运行页给 32K / 64K / 128K / 256K，直接交给 --context（CLI 收 32k 或 token 数）
     if let Some(n) = a["ctx"].as_u64().filter(|n| *n > 0) {
         args.extend(["--context".into(), n.to_string()]);
+    }
+    // 思考模式（官方五档）：关 = 先不想；默认 = 交给引擎；低 / 中 / 高 = 引擎的三档 effort。
+    // 「中」用引擎的 high，「高」用 xhigh —— CLI 的 --effort 只有 off/low/high/xhigh 四档
+    match a["think"].as_str().unwrap_or_default() {
+        "off" => args.extend(["--thinking".into(), "off".into()]),
+        "low" => args.extend(["--effort".into(), "low".into()]),
+        "mid" => args.extend(["--effort".into(), "high".into()]),
+        "high" => args.extend(["--effort".into(), "xhigh".into()]),
+        _ => (),
+    }
+    // 看图：模型文件夹里有看图组件（mmproj / Vision 包）才传；不传就走引擎默认
+    if let Ok(mut flag) = STRATA_VISION.lock() {
+        *flag = None;
+    }
+    if let Some(v) = a["vision"].as_str().filter(|v| matches!(*v, "on" | "off")) {
+        args.extend(["--vision".into(), v.into()]);
+        if let Ok(mut flag) = STRATA_VISION.lock() {
+            *flag = Some(v == "on");
+        }
     }
     // 同一个端口只能有一个实例：--restart 会先停掉正在服务的那个再按这些选择启动
     let port = free_port(a["port"].as_u64().unwrap_or(STRATA_PORT as u64) as u16);
@@ -815,6 +846,9 @@ fn strata_stop(ctx: &Ctx, app: &AppHandle) -> Reply {
     if let Ok(mut hint) = STRATA_PORT_HINT.lock() {
         *hint = None;
     }
+    if let Ok(mut flag) = STRATA_VISION.lock() {
+        *flag = None;
+    }
     forget_strata_status();
     Ok(strata_info(ctx, false))
 }
@@ -833,6 +867,7 @@ fn endpoint() -> Value {
                 "base": running["base"],
                 "port": running["port"],
                 "model": running["model"],
+                "vision": running["vision"],
             });
         }
     }
@@ -1111,6 +1146,23 @@ fn pack_main_file(pack: &Pack, dir: &Path) -> Option<PathBuf> {
     None
 }
 
+// 看图组件：官方仓库里 glimmer / deepseek 下的是 mmproj-*.gguf，qwen4 下的是 *-Vision.strata；
+// `strata scan` 也把这些文件标成 role=vision。有组件才让「看图」开关可用
+fn vision_in(dir: &Path) -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.into_iter().find(|name| {
+        let lower = name.to_ascii_lowercase();
+        (lower.contains("mmproj") && lower.ends_with(".gguf"))
+            || (lower.contains("vision") && lower.ends_with(".strata"))
+    })
+}
+
 // mmproj / dflash 这类配套文件官方可能下的是别的量化版本：同前缀的 .gguf 也算，不卡大小
 fn companion_in(dir: &Path, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -1276,6 +1328,7 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                 .find(|dir| complete_in(dir, main));
             let installed = complete && found.is_some();
             let cached = found.as_ref().is_some_and(|dir| dir != &target);
+            let vision = found.as_ref().and_then(|dir| vision_in(dir));
             items.push(json!({
                 "id": pack.id,
                 "repo": repo.repo,
@@ -1289,6 +1342,8 @@ fn catalog(ctx: &Ctx, refresh: bool) -> Reply {
                 "incomplete": !complete,
                 "installed": installed,
                 "cached": cached,
+                "vision": vision.is_some(),
+                "vision_file": vision,
                 "dir": found.unwrap_or_else(|| target.clone()),
                 "target": target,
                 "data_dir": data,
@@ -1932,5 +1987,24 @@ mod tests {
             "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
             999
         ));
+    }
+
+    #[test]
+    fn picture_component_is_recognised_in_a_pack_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(vision_in(dir.path()).is_none());
+        // glimmer / deepseek：mmproj-*.gguf
+        fs::write(dir.path().join("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"), b"x").unwrap();
+        assert_eq!(
+            vision_in(dir.path()).as_deref(),
+            Some("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf")
+        );
+        // qwen4：*-Vision.strata
+        let qwen = tempfile::tempdir().unwrap();
+        fs::write(qwen.path().join("Qwen4-35B-A3B-Vision.strata"), b"x").unwrap();
+        assert_eq!(
+            vision_in(qwen.path()).as_deref(),
+            Some("Qwen4-35B-A3B-Vision.strata")
+        );
     }
 }

@@ -4,6 +4,7 @@ pub(crate) mod routes;
 use crate::{Ctx, Reply};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -66,18 +67,63 @@ impl Capacity {
                "gpu_bytes":gpu,"ram_bytes":ram,"disk_bytes":disk,"gpu_note":"按可用显存容量估算","ram_note":"预留系统和缓存空间","disk_note":"超出容量时按需读取","est_tps":1./seconds.max(0.01)})
     }
 }
-fn get_model(row: &Value, p: &Path, cap: &Capacity, n: u64) -> Reply {
-    let mut m = gguf::describe(
-        p,
+// 文件没变（大小 + 修改时间一致）就用索引里缓存的描述，不再打开 GGUF 文件头；
+// 只有文件真的变了才重新解析元数据（启动时的扫描因此不再逐个读文件）
+fn sig(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(json!({"size": meta.len(), "mtime": mtime}))
+}
+fn same_sig(row: &Value, path: &Path) -> bool {
+    let Some(now) = sig(path) else {
+        return false;
+    };
+    row["sig"]["size"] == now["size"] && row["sig"]["mtime"] == now["mtime"]
+}
+fn cached(row: &Value) -> Option<Value> {
+    row["cached"].is_object().then(|| row["cached"].clone())
+}
+fn describe_row(row: &Value, path: &Path) -> Result<Value, String> {
+    if same_sig(row, path) {
+        if let Some(mut hit) = cached(row) {
+            // 看图组件可能是后来才放进同一文件夹的：这里只看一眼目录，不读文件头
+            if hit["mmproj"].is_null() {
+                if let Some(projector) = gguf::auto_projector(path) {
+                    hit["mmproj"] = json!(projector);
+                }
+            }
+            return Ok(hit);
+        }
+    }
+    gguf::describe(
+        path,
         row["imported"].as_bool().unwrap_or(true),
         &row["repo"],
         &row["mmproj"],
-    )?;
+    )
+}
+fn with_plan(mut m: Value, cap: &Capacity, n: u64) -> Value {
     let max = m["info"]["ctx_max"].as_u64().unwrap_or(0);
     let context = if n == 0 { 8192 } else { n };
     let context = if max > 0 { context.min(max) } else { context };
     m["plan"] = cap.plan(m["info"]["total_bytes"].as_u64().unwrap_or(0), context);
-    Ok(m)
+    m
+}
+fn get_model(row: &Value, p: &Path, cap: &Capacity, n: u64) -> Reply {
+    Ok(with_plan(describe_row(row, p)?, cap, n))
+}
+// 设置里的模型目录换了以后，旧目录里的模型不能继续出现在列表里
+fn under(base: &Path, path: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let dir = norm(base);
+    let dir = dir.trim_end_matches('\\');
+    let file = norm(path);
+    file == dir || file.starts_with(&format!("{dir}\\"))
 }
 pub fn lookup(ctx: &Ctx, path: &str) -> Reply {
     get_model(
@@ -87,7 +133,14 @@ pub fn lookup(ctx: &Ctx, path: &str) -> Reply {
         0,
     )
 }
-fn register(ctx: &Ctx, p: &Path, imported: bool, repo: Value, projector: Option<&Path>) -> Reply {
+fn register(
+    ctx: &Ctx,
+    p: &Path,
+    imported: bool,
+    repo: Value,
+    projector: Option<&Path>,
+    manual: bool,
+) -> Reply {
     let path = fs::canonicalize(p).map_err(|e| e.to_string())?;
     if gguf::is_projector(&path) {
         return Err("请选择主模型 GGUF 文件".into());
@@ -95,6 +148,10 @@ fn register(ctx: &Ctx, p: &Path, imported: bool, repo: Value, projector: Option<
     let path = gguf::shards(&path).map_err(|e| e.to_string())?.remove(0);
     let key = path.to_str().ok_or("模型路径不是 UTF-8")?;
     let mut row = json!({"imported":imported,"repo":repo});
+    // 手动导入的模型可能在模型目录外面：列表照样显示（否则「导入」看起来什么都没发生）
+    if manual {
+        row["manual"] = json!(true);
+    }
     let cap = Capacity::read(ctx)?;
     let mut result = Value::Null;
     update(ctx, |rows| {
@@ -105,7 +162,16 @@ fn register(ctx: &Ctx, p: &Path, imported: bool, repo: Value, projector: Option<
             row["mmproj"] = json!(file);
             row["owned_projector"] = json!(file);
         }
-        result = get_model(&row, &path, &cap, 0)?;
+        let m = gguf::describe(
+            &path,
+            row["imported"].as_bool().unwrap_or(true),
+            &row["repo"],
+            &row["mmproj"],
+        )?;
+        // 描述和文件签名一起存进索引：下次列表直接复用，不再读文件头
+        row["sig"] = sig(&path).unwrap_or(Value::Null);
+        row["cached"] = m.clone();
+        result = with_plan(m, &cap, 0);
         rows[key] = row;
         Ok(())
     })?;
@@ -114,13 +180,39 @@ fn register(ctx: &Ctx, p: &Path, imported: bool, repo: Value, projector: Option<
 fn list(ctx: &Ctx) -> Reply {
     let rows = index(ctx)?;
     let cap = Capacity::read(ctx)?;
+    let dir = base(ctx)?;
+    let base = fs::canonicalize(&dir).unwrap_or(dir);
     let mut out = Vec::new();
+    // 列表过程中补写回索引的（大小/修改时间变了、缓存对不上）描述
+    let mut fresh: Vec<(String, Value, Value)> = Vec::new();
     if let Some(obj) = rows.as_object() {
         for (p, r) in obj {
-            if Path::new(p).is_file() {
-                out.push(get_model(r, Path::new(p), &cap, 0)?);
+            let path = Path::new(p);
+            let visible = under(&base, path) || r["manual"] == true;
+            if !visible || !path.is_file() {
+                continue;
             }
+            let m = describe_row(r, path)?;
+            if !same_sig(r, path) {
+                if let Some(now) = sig(path) {
+                    fresh.push((p.clone(), now, m.clone()));
+                }
+            }
+            out.push(with_plan(m, &cap, 0));
         }
+    }
+    if !fresh.is_empty() {
+        update(ctx, |rows| {
+            for (key, now, m) in fresh {
+                let row = &mut rows[key];
+                if row.is_null() {
+                    continue;
+                }
+                row["sig"] = now;
+                row["cached"] = m;
+            }
+            Ok(())
+        })?;
     }
     Ok(json!(out))
 }
@@ -160,7 +252,11 @@ fn scan(ctx: &Ctx) -> Reply {
     let mut files = Vec::new();
     walk_gguf(&dir, 3, &mut files);
     files.sort();
+    let base = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let rows = index(ctx)?;
     let mut found = 0usize;
+    let mut keep: HashSet<String> = HashSet::new();
+    let mut updates: Vec<(String, Value)> = Vec::new();
     for path in files {
         if gguf::is_projector(&path) {
             continue;
@@ -169,10 +265,49 @@ fn scan(ctx: &Ctx) -> Reply {
         if gguf::shards(&path).map(|list| list.first() != Some(&path)).unwrap_or(true) {
             continue;
         }
-        if register(ctx, &path, true, Value::Null, None).is_ok() {
+        let Ok(path) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let Some(key) = path.to_str().map(str::to_string) else {
+            continue;
+        };
+        keep.insert(key.clone());
+        let row = rows
+            .get(key.as_str())
+            .filter(|r| !r.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({"imported":true,"repo":Value::Null}));
+        // 已经登记过、文件也没变（大小 + 修改时间）：跳过 GGUF 文件头解析
+        if same_sig(&row, &path) && cached(&row).is_some() {
             found += 1;
+            continue;
         }
+        let Ok(m) = gguf::describe(
+            &path,
+            row["imported"].as_bool().unwrap_or(true),
+            &row["repo"],
+            &row["mmproj"],
+        ) else {
+            continue;
+        };
+        let mut row = row;
+        row["sig"] = sig(&path).unwrap_or(Value::Null);
+        row["cached"] = m;
+        updates.push((key, row));
+        found += 1;
     }
+    // 一次写入索引：新增/更新的条目；同时清掉不在当前模型目录里的旧条目
+    // （设置里改了模型目录以后，旧目录的模型不能再跟着显示）
+    update(ctx, |rows| {
+        let obj = rows.as_object_mut().ok_or("模型索引损坏")?;
+        for (key, row) in updates {
+            obj.insert(key, row);
+        }
+        obj.retain(|key, row| {
+            row["manual"] == true || (keep.contains(key) && under(&base, Path::new(key)))
+        });
+        Ok(())
+    })?;
     Ok(json!({"dir": dir, "models": found}))
 }
 pub fn forget_moved(ctx: &Ctx, old_path: &Path) -> Result<(), String> {
@@ -332,6 +467,9 @@ fn pick_projector(ctx: &Ctx, a: &Value) -> Reply {
             return Err("模型未登记".into());
         }
         rows[key]["mmproj"] = json!(p);
+        // 看图组件换了：缓存的描述作废，下次列表重新解析
+        rows[key]["sig"] = Value::Null;
+        rows[key]["cached"] = Value::Null;
         Ok(())
     })?;
     Ok(json!(p))
@@ -357,7 +495,7 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &tauri::AppHandle) -> Option
             .add_filter("GGUF", &["gguf"])
             .pick_file())),
         "import_path" => {
-            argument(a, "path").and_then(|p| register(ctx, Path::new(p), true, Value::Null, None))
+            argument(a, "path").and_then(|p| register(ctx, Path::new(p), true, Value::Null, None, true))
         }
         "plan_model" => preview(ctx, a),
         "pick_mmproj_file" => pick_projector(ctx, a),
@@ -377,6 +515,9 @@ mod tests {
     fn importing_and_removing_a_split_model_preserves_source_files() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::new(tmp.path().join("state")).unwrap();
+        // 文件就放在设置里的模型目录：列表只显示当前目录里的模型
+        ctx.write("settings", &json!({"models_dir": tmp.path()}))
+            .unwrap();
         let mut fixture = b"GGUF".to_vec();
         fixture.extend(3u32.to_le_bytes());
         fixture.extend(0u64.to_le_bytes());
@@ -384,9 +525,9 @@ mod tests {
         let first = tmp.path().join("model-Q4_K_M-00001-of-00002.gguf");
         let second = tmp.path().join("model-Q4_K_M-00002-of-00002.gguf");
         fs::write(&first, &fixture).unwrap();
-        assert!(register(&ctx, &first, true, Value::Null, None).is_err());
+        assert!(register(&ctx, &first, true, Value::Null, None, false).is_err());
         fs::write(&second, &fixture).unwrap();
-        let model = register(&ctx, &second, true, Value::Null, None).unwrap();
+        let model = register(&ctx, &second, true, Value::Null, None, false).unwrap();
         assert_eq!(model["info"]["total_bytes"], 48);
         assert_eq!(model["info"]["file_type"], "Q4_K_M");
         assert_eq!(list(&ctx).unwrap().as_array().unwrap().len(), 1);
@@ -412,5 +553,55 @@ mod tests {
         assert!(first.exists() && second.exists());
         assert_eq!(list(&ctx).unwrap(), json!([]));
         assert_eq!(catalog(&ctx).unwrap().as_array().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn models_outside_the_configured_folder_are_hidden_and_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().join("state")).unwrap();
+        let mut fixture = b"GGUF".to_vec();
+        fixture.extend(3u32.to_le_bytes());
+        fixture.extend(0u64.to_le_bytes());
+        fixture.extend(0u64.to_le_bytes());
+        let current = tmp.path().join("current");
+        fs::create_dir_all(&current).unwrap();
+        let old = tmp.path().join("old").join("model-Q4_K_M.gguf");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, &fixture).unwrap();
+        ctx.write("settings", &json!({"models_dir": &current}))
+            .unwrap();
+        // 上一版索引里留下的旧目录模型：不显示
+        register(&ctx, &old, true, Value::Null, None, false).unwrap();
+        assert_eq!(list(&ctx).unwrap(), json!([]));
+        // 扫描按当前目录重建索引：旧目录的条目被清掉
+        assert_eq!(scan(&ctx).unwrap()["models"], 0);
+        assert!(index(&ctx).unwrap().as_object().unwrap().is_empty());
+        // 手动导入的模型允许放在目录外（「导入本地 GGUF」不能看起来没反应）
+        register(&ctx, &old, true, Value::Null, None, true).unwrap();
+        assert_eq!(list(&ctx).unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scanning_reuses_the_cached_description_until_the_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().join("state")).unwrap();
+        let mut fixture = b"GGUF".to_vec();
+        fixture.extend(3u32.to_le_bytes());
+        fixture.extend(0u64.to_le_bytes());
+        fixture.extend(0u64.to_le_bytes());
+        let file = tmp.path().join("model-Q4_K_M.gguf");
+        fs::write(&file, &fixture).unwrap();
+        ctx.write("settings", &json!({"models_dir": tmp.path()}))
+            .unwrap();
+        assert_eq!(scan(&ctx).unwrap()["models"], 1);
+        // 文件没变：第二次扫描直接用索引里的缓存，不再解析文件头
+        let key = fs::canonicalize(&file).unwrap().to_str().unwrap().to_string();
+        update(&ctx, |rows| {
+            rows[key.as_str()]["cached"]["name"] = json!("缓存里的名字");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(scan(&ctx).unwrap()["models"], 1);
+        assert_eq!(list(&ctx).unwrap()[0]["name"], "缓存里的名字");
     }
 }

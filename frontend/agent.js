@@ -276,6 +276,9 @@ S.useComputer = false;
 S.vision = {}; // 端口 → 是否支持看图
 
 async function serverVision() {
+  const local = localServer();
+  // 加速引擎（Strata / Magnitude）：能不能看图由启动时的 --vision 和模型自带的看图组件决定
+  if (local.running && local.engine !== 'llama') return local.vision !== false;
   const port = S.server.port;
   if (!port) return false;
   if (port in S.vision) return S.vision[port];

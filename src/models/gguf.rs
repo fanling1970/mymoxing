@@ -201,16 +201,7 @@ pub fn describe(
         .as_str()
         .map(PathBuf::from)
         .filter(|p| p.is_file())
-        .or_else(|| {
-            let mut candidates: Vec<_> = fs::read_dir(path.parent()?)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| is_projector(p))
-                .collect();
-            candidates.sort();
-            (candidates.len() == 1).then(|| candidates.remove(0))
-        });
+        .or_else(|| auto_projector(path));
     Ok(
         json!({"path":path,"name":meta["general.name"].as_str().unwrap_or(stem),"imported":imported,"repo":repo,"mmproj":mm,
         "info":{"arch":arch,"file_type":file_type,"files":files,"total_bytes":size,"block_count":field("block_count"),"expert_count":field("expert_count"),
@@ -222,4 +213,15 @@ pub fn is_projector(path: &Path) -> bool {
         let name = s.to_ascii_lowercase();
         name.contains("mmproj") && name.ends_with(".gguf")
     })
+}
+// 模型文件夹里唯一的 mmproj 就是这个模型的看图组件（多个时无法判断，交给用户手动选）
+pub fn auto_projector(path: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<_> = fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_projector(p))
+        .collect();
+    candidates.sort();
+    (candidates.len() == 1).then(|| candidates.remove(0))
 }

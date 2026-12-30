@@ -351,6 +351,7 @@ fn download(cmd: &str, a: &Value, ctx: &Ctx, h: &Hub, app: &tauri::AppHandle) ->
                     .iter()
                     .find(|p| gguf::is_projector(p))
                     .map(PathBuf::as_path),
+                false,
             )
         }
     })();
@@ -532,7 +533,7 @@ mod tests {
             |_| (),
         )
         .unwrap();
-        let model = register(&ctx, &files[0], false, json!(repo), None).unwrap();
+        let model = register(&ctx, &files[0], false, json!(repo), None, false).unwrap();
         assert_eq!(model["info"]["arch"], "llama");
         remove(&ctx, &json!({"path":model["path"],"deleteFiles":true})).unwrap();
         assert!(!files[0].exists());

@@ -35,7 +35,7 @@ function localServer() {
   }
   const a = S.accelChat;
   if (a && a.running && a.base) {
-    return { engine: a.engine, base: a.base, name: a.model || (a.engine === 'strata' ? 'Strata 模型' : 'Magnitude 模型'), ready: a.ready !== false, running: true, relay: true };
+    return { engine: a.engine, base: a.base, name: a.model || (a.engine === 'strata' ? 'Strata 模型' : 'Magnitude 模型'), ready: a.ready !== false, running: true, relay: true, vision: a.vision !== false };
   }
   return { engine: null, base: '', name: '', ready: false, running: false, relay: false };
 }
