@@ -343,6 +343,27 @@ pub fn launch_args(
             ]);
         }
     }
+    // Jinja 模板：让新版聊天模板（Qwen / Gemma 等）按官方命令带上
+    if !has(&["--jinja"]) {
+        args.push("--jinja".into());
+    }
+    // 同时处理几个请求（-np）：默认 1，和官方截图一致；设了就按设置走
+    if !has(&["-np", "--parallel"]) {
+        let np = cfg["parallel"].as_u64().unwrap_or(1).clamp(1, 4);
+        args.extend(["-np".into(), np.to_string()]);
+    }
+    // 加载方式：never = --no-mmap（整文件读进内存）；auto = 小模型（≤16 GB）不走映射，
+    // 大模型保留默认映射，避免内存不够时启动失败；always = 始终用映射
+    let no_mmap = match cfg["load_mode"].as_str().unwrap_or("auto") {
+        "never" => true,
+        "always" => false,
+        _ => std::fs::metadata(path)
+            .map(|m| m.len() <= 16 * 1024 * 1024 * 1024)
+            .unwrap_or(false),
+    };
+    if no_mmap && !has(&["--no-mmap", "--mmap"]) {
+        args.push("--no-mmap".into());
+    }
     let fa = cfg["perf_fa"] != "off" && level < 2;
     if !has(&["-fa", "--flash-attn"]) {
         args.extend(["-fa".into(), if fa { "on" } else { "off" }.into()]);
@@ -396,7 +417,7 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     let mut cmd = Command::new(exe);
     let mm = model["mmproj"]
         .as_str()
-        .filter(|p| !p.is_empty() && level < 4);
+        .filter(|p| !p.is_empty() && level < 4 && a["vision"] != false);
     let args = launch_args(
         &cfg,
         path,

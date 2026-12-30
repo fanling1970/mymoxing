@@ -54,7 +54,8 @@ const S = {
   search: { q: '', hits: null, loading: false, repo: null, quants: null, qLoading: false },
   run: { path: null, ctx: 0, plan: null, starting: false, error: '', lastTps: null, stats: null },
   logs: [],
-  thinking: store.get('thinking', true),
+  thinkLevel: store.get('thinkLevel', 'default'), // 关 / 默认 / 低 / 中 / 高（和官方五档一致）
+  thinking: store.get('thinkLevel', 'default') !== 'off',
   chats: store.get('chats', []),
   chatId: null,
   streaming: false,
@@ -863,9 +864,16 @@ function pageRun() {
   const opts = packs.length
     ? `${ggufOpts ? `<optgroup label="本机模型">${ggufOpts}</optgroup>` : ''}${packOpts}`
     : ggufOpts;
-  const ctxs = [[0, '自动'], [8192, '8K'], [16384, '16K'], [32768, '32K'], [65536, '64K']]
+  const ctxs = [[0, '自动'], [8192, '8K'], [16384, '16K'], [32768, '32K'], [65536, '64K'], [131072, '128K'], [262144, '256K']]
     .map(([v, l]) => `<button role="radio" aria-checked="${r.ctx === v}" class="${r.ctx === v ? 'on' : ''}" data-act="ctx" data-v="${v}">${l}</button>`)
     .join('');
+  const maxCtx = m?.info?.ctx_max;
+  const parallel = Math.min(4, Math.max(1, +(S.settings?.parallel || 1)));
+  const loadMode = S.settings?.load_mode || 'auto';
+  const visionOn = store.get(`vision:${r.path}`, true);
+  const hasVision = !!m?.mmproj;
+  const THINK_LEVELS = [['off', '关'], ['default', '默认'], ['low', '低'], ['mid', '中'], ['high', '高']];
+  const thinkBtn = ([v, l]) => `<button type="button" role="radio" aria-checked="${S.thinkLevel === v}" class="${S.thinkLevel === v ? 'on' : ''}" data-act="thinkLevel" data-v="${v}">${l}</button>`;
 
   const layer = (cls, title, used, cap, note) => `<div class="layer ${cls}">
       <div class="between"><span>${title}</span><span class="mono" style="font-size:13px">${cap ? `${fmtGB(used)} / ${fmtGB(cap)}` : fmtGB(used)}</span></div>
@@ -879,6 +887,12 @@ function pageRun() {
        ${layer('gpu', `显卡 · ${esc(g ? g.name : '无独立显卡')}`, p.gpu_bytes + (p.gpu_bytes > 0 ? p.kv_bytes : 0), g ? g.vram_bytes : 0, p.gpu_note)}
        ${layer('ram', `内存 · ${esc(h?.memory.kind || '')}`, p.ram_bytes, h ? h.memory.total_bytes : 0, p.ram_note)}
        ${layer('disk', '硬盘 · 按需读取', p.disk_bytes, 0, p.disk_note)}
+       <div class="opt"><div><div class="t">看图功能</div><div class="s">${hasVision ? '模型文件夹里有配套的看图组件（mmproj），打开后对话里可以发图片' : '这个模型文件夹里没有看图组件（mmproj），只能文字对话'}</div></div>
+         <button class="switch ${hasVision && visionOn ? 'on' : ''}" role="switch" aria-checked="${hasVision && visionOn}" aria-label="看图功能" data-act="visionToggle" ${hasVision ? '' : 'disabled'}></button></div>
+       <div class="stack" style="gap:6px"><div class="t" style="font-size:14px">加载方式</div>
+         <div class="radios" role="radiogroup" aria-label="加载方式">${[['auto', '自动'], ['always', '始终映射'], ['never', '不映射']].map(([v, l]) => `<button type="button" role="radio" aria-checked="${loadMode === v}" class="${loadMode === v ? 'on' : ''}" data-act="loadMode" data-v="${v}">${l}</button>`).join('')}</div>
+         <div class="muted" style="font-size:12px">自动：小模型直接读进内存（更快的首次加载）；不映射：整文件读进内存，需要足够内存；始终映射：按需从硬盘读，内存占用更低。</div></div>
+       <div class="muted" style="font-size:12.5px;line-height:1.7">LoRA：想微调这个模型的话，把 LoRA 适配器 .gguf 放到模型同一个文件夹，启动时会自动带上（在「高级：启动参数」里也可以手动加 <code>--lora</code>）。</div>
        ${argsHtml(r)}`
       : '<div class="empty">正在计算…</div>';
 
@@ -912,7 +926,7 @@ function pageRun() {
   return `<div class="page">
     ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
     <div class="page-head">
-      <div class="stack" style="gap:6px"><div class="muted" style="font-size:13px">${runningNow ? (runningReady ? '正在运行' : '正在加载') : '准备运行'}</div>
+      <div class="stack" style="gap:6px"><div class="muted" style="font-size:13px">${runningNow ? (runningReady ? '正在运行' : '正在加载') : '准备运行'}${pack ? ' · 引擎：Strata' : ' · 引擎：llama.cpp'}</div>
         <label class="sr" for="runSel">选择模型</label><select id="runSel" class="input" data-change="runSel" style="font-size:15px;font-weight:600;max-width:640px">${opts}</select>
         ${locals.length + packs.length > 1 ? `<div class="muted" style="font-size:12px">共 ${locals.length + packs.length} 个模型，在上面的下拉框里切换</div>` : ''}</div>
       <button class="btn" data-act="go" data-page="models">管理模型</button>
@@ -922,14 +936,22 @@ function pageRun() {
     <div class="split">
       <div class="stack" style="gap:14px">
         <section class="card stack" style="gap:16px" aria-label="自动分层规划">${planHtml}</section>
-        ${accelHtml()}
+        ${pack ? '' : accelHtml()}
       </div>
       ${pack ? strataSideHtml(pack, strataLive, runningPack) : `<section class="card side-card stack" style="gap:20px" aria-label="运行设置">
-        <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度${p ? ` · 当前 ${p.ctx / 1024}K` : ''}</div><div class="radios" role="radiogroup" aria-label="上下文长度">${ctxs}</div><div class="muted" style="font-size:12px">越长越能读长文档，但更占显存。「自动」会选不降速的最大值。</div></div>
-        <div class="opt"><div><div class="t">思考模式</div><div class="s">先想再答，更准但更慢（支持的模型才有效）</div></div><button class="switch ${S.thinking ? 'on' : ''}" role="switch" aria-checked="${S.thinking}" aria-label="思考模式" data-act="toggleThinking"></button></div>
+        <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度${p ? ` · 当前 ${p.ctx / 1024}K` : ''}${maxCtx ? ` · 模型最大支持 ${Math.round(maxCtx / 1024)}K` : ''}</div><div class="radios" role="radiogroup" aria-label="上下文长度">${ctxs}</div><div class="muted" style="font-size:12px">越长越能读长文档，但更占显存。「自动」会选不降速的最大值。</div></div>
+        <div class="stack" style="gap:10px"><div><div class="t" style="font-size:13.5px">思考模式</div><div class="s" style="font-size:12px;color:var(--text-3)">先想再答，会更慢更准（支持的模型才有效）</div></div>
+          <div class="radios" role="radiogroup" aria-label="思考模式">${THINK_LEVELS.map(thinkBtn).join('')}</div></div>
+        <div class="stack" style="gap:10px"><div class="t" style="font-size:13.5px">同时处理几个请求</div>
+          <div class="radios" role="radiogroup" aria-label="同时处理几个请求">${[1, 2, 3, 4].map((v) => `<button type="button" role="radio" aria-checked="${parallel === v}" class="${parallel === v ? 'on' : ''}" data-act="setParallel" data-v="${v}">${v}</button>`).join('')}</div>
+          <div class="muted" style="font-size:12px">同时处理 ${parallel} 个请求，改了要重新启动模型才生效。</div></div>
         ${gpuPickHtml()}
         ${perfOptsHtml()}
-        <div class="opt"><div><div class="t">局域网访问</div><div class="s">让手机、其他电脑也能调用这里的 API</div></div><button class="switch ${S.settings?.lan_access ? 'on' : ''}" role="switch" aria-checked="${!!S.settings?.lan_access}" aria-label="局域网访问" data-act="toggleLan"></button></div>
+        <div class="stack" style="gap:8px">
+          <div class="opt"><div><div class="t">开启 API 调用</div><div class="s">让手机、其他电脑和其他软件通过局域网访问 API</div></div><button class="switch ${S.settings?.lan_access ? 'on' : ''}" role="switch" aria-checked="${!!S.settings?.lan_access}" aria-label="开启 API 调用" data-act="toggleLan"></button></div>
+          <div class="row" style="gap:8px;align-items:center"><code class="mono" style="font-size:12px;background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:7px 10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">http://127.0.0.1:${S.settings?.port || 8686}/v1</code><button class="btn sm" data-act="copyApi">复制</button></div>
+          <div class="muted" style="font-size:12px">OpenAI 兼容接口，启动模型后才能调用。</div>
+        </div>
         <div class="est"><div class="stat">${S.server.ready && S.server.model_path === r.path && r.lastTps ? `<span>实际速度</span><b>${r.lastTps.toFixed(1)} tok/s</b>` : `<span>预计速度</span><b>${p ? fmtTps(p.est_tps).replace('约 ', '') : '—'}</b>`}</div><div class="stat"><span>首次加载</span><b>${loadSecs ? `约 ${fmtDur(loadSecs)}` : '—'}</b></div></div>
         ${runningThis
           ? `<button class="btn lg block" data-act="stopModel">停止模型</button>${sv.ready ? '<button class="btn primary lg block" data-act="go" data-page="chat">开始对话</button>' : ''}`
@@ -1110,7 +1132,7 @@ function pageChat() {
     ${chatListWrap()}
     <div class="chat-main">
       <div class="chat-top">${typeof srcButton === 'function' ? srcButton() : `<button class="btn" data-act="go" data-page="run" style="display:flex;align-items:center;gap:8px;font-weight:600">${status}</button>`}
-        <div class="info"><span>思考：${S.thinking ? '开' : '关'}</span><span>本机运行 · 不联网</span></div></div>
+        <div class="info"><span>思考：${({ off: '关', default: '默认', low: '低', mid: '中', high: '高' })[S.thinkLevel] || '默认'}</span><span>本机运行 · 不联网</span></div></div>
       ${S.crash ? crashBanner() : ''}
       <div class="msgs" id="msgs"><div class="msgs-in">${msgs}</div></div>
       <div class="composer-wrap">
@@ -1478,7 +1500,7 @@ async function refreshPlan() {
     return;
   }
   try {
-    r.plan = await call('plan_model', { path: r.path, ctx: r.ctx || null });
+    r.plan = await call('plan_model', { path: r.path, ctx: r.ctx || null, vision: store.get(`vision:${r.path}`, true) });
   } catch {
     r.plan = null;
   }
@@ -1637,9 +1659,32 @@ const actions = {
     S.run.ctx = +d.v;
     refreshPlan();
   },
-  toggleThinking: () => {
-    S.thinking = !S.thinking;
-    store.set('thinking', S.thinking);
+  thinkLevel: (d) => {
+    S.thinkLevel = d.v;
+    S.thinking = d.v !== 'off';
+    store.set('thinkLevel', d.v);
+    render();
+  },
+  // 同时处理几个请求（-np）：保存进设置，启动时传给引擎
+  setParallel: async (d) => {
+    if (!S.settings) return;
+    S.settings.parallel = +d.v;
+    await call('save_settings', { settings: S.settings });
+    if (S.server.running) S.run.perfDirty = true;
+    render();
+  },
+  // 加载方式（--no-mmap）：保存进设置，启动时传给引擎
+  loadMode: async (d) => {
+    if (!S.settings) return;
+    S.settings.load_mode = d.v;
+    await call('save_settings', { settings: S.settings });
+    if (S.server.running) S.run.perfDirty = true;
+    render();
+  },
+  // 看图开关：按模型单独记，关掉后重新启动就不带 mmproj
+  visionToggle: () => {
+    const key = `vision:${S.run.path}`;
+    store.set(key, !store.get(key, true));
     render();
   },
   pickGpu: async (d) => {
@@ -1769,7 +1814,7 @@ const actions = {
     S.logs = [];
     render();
     try {
-      r.actual = await call('start_model', { path: r.path, ctx: r.ctx || null, safe });
+      r.actual = await call('start_model', { path: r.path, ctx: r.ctx || null, safe, vision: store.get(`vision:${r.path}`, true) });
       toast('模型已就绪，可以开始对话了');
     } catch (e) {
       r.error = typeof e === 'string' ? e : String(e);

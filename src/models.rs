@@ -491,7 +491,7 @@ fn preview(ctx: &Ctx, a: &Value) -> Reply {
         m["plan"]["ctx"].as_u64().unwrap_or(8192),
         port,
         level,
-        m["mmproj"].as_str(),
+        m["mmproj"].as_str().filter(|_| a["vision"] != false),
         args,
     )?;
     let mut editable = Vec::new();
