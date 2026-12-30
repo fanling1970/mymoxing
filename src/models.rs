@@ -2,7 +2,7 @@ mod gguf;
 mod hub;
 pub(crate) mod routes;
 use crate::{Ctx, Reply};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::HashSet,
     fs,
@@ -218,39 +218,99 @@ fn list(ctx: &Ctx) -> Reply {
 }
 
 // 设置里的模型目录自动扫一遍：普通 GGUF（跳过分片后面的和看图组件）自动登记，
-// 不用每次手动「导入本地 GGUF」
-fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(read) = fs::read_dir(dir) else {
+// 不用每次手动「导入本地 GGUF」。
+// 目录 mtime 没变就不再 read_dir：直接用上次记下的文件清单（只有 stat，没有递归列目录）
+fn dir_mtime(dir: &Path) -> u64 {
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+fn walk_cached(
+    dir: &Path,
+    depth: usize,
+    known: &Value,
+    files_out: &mut Vec<PathBuf>,
+    dirs_out: &mut Map<String, Value>,
+) {
+    let key = dir.to_string_lossy().to_string();
+    let mtime = dir_mtime(dir);
+    let hit = known
+        .get(key.as_str())
+        .and_then(Value::as_object)
+        .filter(|entry| entry.get("mtime").and_then(Value::as_u64) == Some(mtime));
+    if let Some(entry) = hit {
+        if let Some(list) = entry["files"].as_array() {
+            for file in list {
+                if let Some(path) = file.as_str() {
+                    files_out.push(PathBuf::from(path));
+                }
+            }
+        }
+        if let Some(list) = entry["subdirs"].as_array() {
+            for sub in list {
+                if let Some(path) = sub.as_str() {
+                    walk_cached(Path::new(path), depth.saturating_sub(1), known, files_out, dirs_out);
+                }
+            }
+        }
+        dirs_out.insert(key, Value::Object(entry.clone()));
         return;
-    };
-    for entry in read.flatten() {
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => {
-                // Strata 自己的模型目录不按普通 GGUF 登记（那些文件只有 Strata 引擎认）
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if depth == 0 || name == "strata" || name.starts_with("strata-") {
-                    continue;
+    }
+    let mut files: Vec<String> = Vec::new();
+    let mut subdirs: Vec<String> = Vec::new();
+    if let Ok(read) = fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    // Strata 自己的模型目录不按普通 GGUF 登记（那些文件只有 Strata 引擎认）
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if depth == 0 || name == "strata" || name.starts_with("strata-") {
+                        continue;
+                    }
+                    subdirs.push(path.to_string_lossy().to_string());
                 }
-                walk_gguf(&path, depth - 1, out);
-            }
-            Ok(_) => {
-                let is_gguf = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-                if is_gguf {
-                    out.push(path);
+                Ok(_) => {
+                    let is_gguf = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                    if is_gguf {
+                        files.push(path.to_string_lossy().to_string());
+                    }
                 }
+                Err(_) => (),
             }
-            Err(_) => (),
         }
     }
+    subdirs.sort();
+    for sub in &subdirs {
+        walk_cached(Path::new(sub), depth.saturating_sub(1), known, files_out, dirs_out);
+    }
+    files.sort();
+    files_out.extend(files.iter().map(PathBuf::from));
+    dirs_out.insert(
+        key,
+        json!({"mtime": mtime, "files": files, "subdirs": subdirs}),
+    );
 }
 fn scan(ctx: &Ctx) -> Reply {
     let dir = base(ctx)?;
+    // 上一次扫描记下的目录树：根目录变了（用户换了模型目录）就整份作废
+    let text = dir.to_string_lossy().to_string();
+    let saved = ctx.read("scan_dirs", json!({}))?;
+    let known = if saved["dir"].as_str() == Some(text.as_str()) {
+        saved["dirs"].clone()
+    } else {
+        json!({})
+    };
     let mut files = Vec::new();
-    walk_gguf(&dir, 3, &mut files);
+    let mut dirs = Map::new();
+    walk_cached(&dir, 3, &known, &mut files, &mut dirs);
+    let _ = ctx.write("scan_dirs", &json!({"dir": &text, "dirs": dirs}));
     files.sort();
     let base = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
     let rows = index(ctx)?;
