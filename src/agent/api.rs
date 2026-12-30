@@ -46,6 +46,73 @@ pub(super) fn abort(id: &str) -> Reply {
     }
     Ok(Value::Null)
 }
+// 请求表由第三方 API 和本地加速引擎共用：前端中止时都走 api_abort
+pub(crate) fn reserve(id: &str) -> Result<oneshot::Receiver<()>, String> {
+    let (tx, rx) = oneshot::channel();
+    let mut active = ACTIVE.lock().map_err(err)?;
+    if active.contains_key(id) {
+        return Err("请求编号重复".into());
+    }
+    active.insert(id.into(), Some(tx));
+    Ok(rx)
+}
+pub(crate) fn release(id: &str) {
+    if let Ok(mut active) = ACTIVE.lock() {
+        active.remove(id);
+    }
+}
+// 把请求发出去，SSE 原样搬回来（reqwest 的分块可能在 UTF-8 字符中间断开）
+pub(crate) fn forward(
+    url: String,
+    token: Option<&str>,
+    body: Value,
+    rx: oneshot::Receiver<()>,
+    emit: impl Fn(&str, &str) -> Result<(), String>,
+) -> Reply {
+    let outcome = tauri::async_runtime::block_on(async {
+        let request = async {
+            let mut request = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .build()
+                .map_err(err)?
+                .post(url);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let mut response = request.json(&body).send().await.map_err(err)?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "HTTP {} {}",
+                    response.status(),
+                    response.text().await.map_err(err)?
+                ));
+            }
+            let mut pending = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(err)? {
+                pending.extend_from_slice(&chunk);
+                let read = match std::str::from_utf8(&pending) {
+                    Ok(s) => s.len(),
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(e) => return Err(e.to_string()),
+                };
+                if read > 0 {
+                    emit("data", std::str::from_utf8(&pending[..read]).map_err(err)?)?;
+                    pending.drain(..read);
+                }
+            }
+            if !pending.is_empty() {
+                return Err("接口返回不完整的 UTF-8 字符".into());
+            }
+            Ok(())
+        };
+        tokio::select! { result=request=>result,_=rx=>Err("请求已取消".into()) }
+    });
+    match outcome {
+        Ok(()) => emit("end", "")?,
+        Err(e) => emit("error", &e)?,
+    };
+    Ok(Value::Null)
+}
 pub(super) fn stream(a: &Value, ctx: &Ctx, app: &tauri::AppHandle) -> Reply {
     let id = arg(a, "reqId")?;
     relay(a, ctx, |kind, text| {
@@ -72,60 +139,10 @@ fn relay(a: &Value, ctx: &Ctx, emit: impl Fn(&str, &str) -> Result<(), String>) 
     body["stream"] = json!(true);
     let url = endpoint(arg(provider, "base_url")?, "chat/completions");
     let key = arg(provider, "key")?;
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut active = ACTIVE.lock().map_err(err)?;
-        if active.contains_key(id) {
-            return Err("请求编号重复".into());
-        }
-        active.insert(id.into(), Some(tx));
-    }
-    let outcome = tauri::async_runtime::block_on(async {
-        let request = async {
-            let mut response = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
-                .build()
-                .map_err(err)?
-                .post(url)
-                .bearer_auth(key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(err)?;
-            if !response.status().is_success() {
-                return Err(format!(
-                    "HTTP {} {}",
-                    response.status(),
-                    response.text().await.map_err(err)?
-                ));
-            }
-            // reqwest chunks can end in the middle of a UTF-8 character.
-            let mut pending = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(err)? {
-                pending.extend_from_slice(&chunk);
-                let read = match std::str::from_utf8(&pending) {
-                    Ok(s) => s.len(),
-                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                    Err(e) => return Err(e.to_string()),
-                };
-                if read > 0 {
-                    emit("data", std::str::from_utf8(&pending[..read]).map_err(err)?)?;
-                    pending.drain(..read);
-                }
-            }
-            if !pending.is_empty() {
-                return Err("接口返回不完整的 UTF-8 字符".into());
-            }
-            Ok(())
-        };
-        tokio::select! { result=request=>result,_=rx=>Err("请求已取消".into()) }
-    });
-    ACTIVE.lock().map_err(err)?.remove(id);
-    match outcome {
-        Ok(()) => emit("end", "")?,
-        Err(e) => emit("error", &e)?,
-    };
-    Ok(Value::Null)
+    let rx = reserve(id)?;
+    let reply = forward(url, Some(key), body, rx, emit);
+    release(id);
+    reply
 }
 
 #[cfg(test)]

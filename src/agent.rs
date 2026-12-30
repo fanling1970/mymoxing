@@ -1,4 +1,4 @@
-mod api;
+pub(crate) mod api;
 mod computer;
 mod files;
 mod knowledge;

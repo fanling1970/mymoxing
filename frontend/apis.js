@@ -27,13 +27,25 @@ function setSrc(src) {
   store.set('modelSrc', src);
 }
 const usingApi = () => S.src.type === 'api' && !!apiOf(S.src.id);
+/** 本地对话服务：优先 llama-server（浏览器能直连），没起但加速引擎在跑时用它 */
+function localServer() {
+  const sv = S.server;
+  if (sv.running && sv.port) {
+    return { engine: 'llama', base: sv.base || `http://127.0.0.1:${sv.port}/v1`, name: sv.model_name || '本地模型', ready: !!sv.ready, running: true, relay: false };
+  }
+  const a = S.accelChat;
+  if (a && a.running && a.base) {
+    return { engine: a.engine, base: a.base, name: a.model || (a.engine === 'strata' ? 'Strata 模型' : 'Magnitude 模型'), ready: a.ready !== false, running: true, relay: true };
+  }
+  return { engine: null, base: '', name: '', ready: false, running: false, relay: false };
+}
 /** 当前模型来源能不能直接用 */
 function srcReady() {
-  if (!usingApi()) return !!S.server.ready;
+  if (!usingApi()) return localServer().ready;
   return !!apiOf(S.src.id).key;
 }
 function srcName() {
-  if (!usingApi()) return S.server.running ? S.server.model_name : '本地模型';
+  if (!usingApi()) return localServer().running ? localServer().name : '本地模型';
   const a = apiOf(S.src.id);
   return `${a.name} · ${S.src.model || a.model}`;
 }
@@ -48,7 +60,11 @@ const STD_PARAMS = ['temperature', 'top_p', 'max_tokens', 'presence_penalty', 'f
 /** 发起一次对话请求，返回和 fetch 一样的对象（ok / status / text() / body.getReader()） */
 async function llmFetch(body, signal) {
   if (!usingApi()) {
-    return fetch(`http://127.0.0.1:${S.server.port}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal, body: JSON.stringify(body) });
+    const local = localServer();
+    if (!local.base) return relayFail('还没有启动模型，先在「运行」页启动一个');
+    // 加速引擎（Strata / Magnitude）不返回 CORS 头，浏览器直连会被拦下，交给后端代转
+    if (local.relay) return relayFetch((id) => invoke('accel_stream', { reqId: id, body }), signal);
+    return fetch(`${local.base}/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal, body: JSON.stringify(body) });
   }
   const b = { messages: body.messages, stream: true };
   if (body.tools) b.tools = body.tools;
@@ -56,12 +72,20 @@ async function llmFetch(body, signal) {
   return apiFetch(S.src.id, S.src.model || '', b, signal);
 }
 
+function relayFail(t) {
+  return { ok: false, status: 0, apiError: true, text: async () => t };
+}
+
 function apiFetch(provider, model, body, signal) {
+  return relayFetch((id) => invoke('api_stream', { reqId: id, provider, model, body }), signal);
+}
+
+/** 经后端转发的一次请求：第三方 API 和本地加速引擎共用，流式结果走 api-stream 事件 */
+function relayFetch(send, signal) {
   const id = `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
   const enc = new TextEncoder();
   let ctrl;
   const stream = new ReadableStream({ start(c) { ctrl = c; } });
-  const fail = (t) => ({ ok: false, status: 0, apiError: true, text: async () => t });
   return new Promise((resolve, reject) => {
     let started = false;
     const start = () => {
@@ -83,7 +107,7 @@ function apiFetch(provider, model, body, signal) {
         end();
         if (!started) {
           started = true;
-          resolve(fail(p.text));
+          resolve(relayFail(p.text));
         } else {
           try { ctrl.error(new Error(p.text)); } catch {}
         }
@@ -100,11 +124,11 @@ function apiFetch(provider, model, body, signal) {
         try { ctrl.error(err); } catch {}
       }
     });
-    invoke('api_stream', { reqId: id, provider, model, body }).catch((e) => {
+    send(id).catch((e) => {
       end();
       if (!started) {
         started = true;
-        resolve(fail(String(e)));
+        resolve(relayFail(String(e)));
       }
     });
   });
@@ -136,9 +160,9 @@ async function llmComplete(messages, { maxTokens = 400, temperature = 0.6, signa
 // ------------------------------------------------------------------ 模型来源切换（对话页、Agent 页顶部）
 function srcButton() {
   const api = usingApi();
-  const sv = S.server;
-  const dot = api ? '<span class="pulse live" style="background:#5B8DEF"></span>' : `<span class="pulse ${sv.ready ? 'live' : ''}" ${sv.running ? '' : 'style="background:#B5AFA1"'}></span>`;
-  const label = api ? esc(srcName()) : S.run.starting && S.run.quickName ? `正在加载 ${esc(S.run.quickName)}…` : sv.running ? `${esc(sv.model_name)}${sv.ready ? '' : '（加载中）'}` : S.pausedChat ? '对话模型已暂停（显存让给了画图）' : '本地模型：还没有启动';
+  const local = localServer();
+  const dot = api ? '<span class="pulse live" style="background:#5B8DEF"></span>' : `<span class="pulse ${local.ready ? 'live' : ''}" ${local.running ? '' : 'style="background:#B5AFA1"'}></span>`;
+  const label = api ? esc(srcName()) : S.run.starting && S.run.quickName ? `正在加载 ${esc(S.run.quickName)}…` : local.running ? `${esc(local.name)}${local.ready ? '' : '（加载中）'}` : S.pausedChat ? '对话模型已暂停（显存让给了画图）' : '本地模型：还没有启动';
   return `<div class="src-wrap"><button class="btn src-btn" data-act="toggleSrcMenu" aria-expanded="${S.srcMenu}" title="切换模型：点一下就加载">${dot}${label}<span class="caret">▾</span></button>${S.srcMenu ? srcMenuHtml() : ''}</div>`;
 }
 function srcMenuHtml() {
@@ -283,7 +307,7 @@ Object.assign(actions, {
     S.srcMenu = false;
     if (d.type === 'local') {
       setSrc({ type: 'local' });
-      if (!S.server.running && !S.pausedChat) return go('run');
+      if (!localServer().running && !S.pausedChat) return go('run');
     } else {
       setSrc({ type: 'api', id: d.id, model: d.model });
       toast(`已切换到 ${srcName()}`);

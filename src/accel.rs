@@ -43,6 +43,10 @@ static FOLDERS: LazyLock<Mutex<HashMap<String, PathBuf>>> =
 static EXPLAIN: LazyLock<Mutex<Option<bool>>> = LazyLock::new(|| Mutex::new(None));
 // strata launch 会一直挂在前台跟着模型服务，句柄留着，停止时一起收拾
 static STRATA_CHILD: LazyLock<Mutex<Option<Child>>> = LazyLock::new(|| Mutex::new(None));
+// `strata launch --status` 每次都要起一个 CLI 进程：界面轮询和对话页查询共用一份缓存
+static STRATA_NOW: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
+// 本程序启动时选的端口：CLI 里同时列出几个实例时，状态只看自己这一个
+static STRATA_PORT_HINT: LazyLock<Mutex<Option<u16>>> = LazyLock::new(|| Mutex::new(None));
 
 // ------------------------------------------------------------------ 通用
 
@@ -181,6 +185,34 @@ fn free_port(start: u16) -> u16 {
     (start..=start.saturating_add(50))
         .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
         .unwrap_or(start)
+}
+
+// CLI 报的是服务根地址，OpenAI 兼容接口挂在 /v1 上（Magnitude 是 /inference/v1，不走这里）
+fn v1_base(url: &str) -> String {
+    let base = url.trim().trim_end_matches('/');
+    if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+// /v1/models 是引擎自己报的实况：有 id 说明模型挂上了，status.value == loaded 才算真就绪。
+// 探测用的地址和界面展示、对话转发是同一个（base 里已经带 /v1）
+fn models_probe(base: &str) -> Option<(String, bool)> {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .user_agent(UA)
+        .build()
+        .ok()?;
+    let value = get_json(&client, &format!("{base}/models")).ok()?;
+    let first = value["data"].as_array()?.first()?.clone();
+    let id = first["id"].as_str()?.to_string();
+    let loaded = first["status"]["value"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("loaded"));
+    Some((id, loaded))
 }
 
 fn pipe(reader: impl Read + Send + 'static, app: AppHandle, tag: &'static str, sink: Arc<Mutex<String>>) {
@@ -468,28 +500,83 @@ fn strata_latest(refresh: bool) -> Option<String> {
     tag
 }
 
-// `strata launch --status --output json` 是官方给机器读的口径：{"ok":true,"running":[...]}
+// `strata launch --status --output json` 是官方给机器读的口径：{"ok":true,"running":[...]}。
+// 这里把「是否真在跑」统一成 running / ready / base，界面、状态栏和对话页都只看这一份
 fn strata_running(cli: &Strata) -> Value {
+    if let Ok(cache) = STRATA_NOW.lock() {
+        if let Some((at, value)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(3) {
+                return value.clone();
+            }
+        }
+    }
+    let value = read_strata_status(cli);
+    if let Ok(mut cache) = STRATA_NOW.lock() {
+        *cache = Some((Instant::now(), value.clone()));
+    }
+    value
+}
+
+fn read_strata_status(cli: &Strata) -> Value {
     let Some(v) = cli.json(&[
         "launch".to_string(),
         "--status".to_string(),
         "--output".to_string(),
         "json".to_string(),
     ]) else {
-        return json!({"running": false});
+        return json!({"running": false, "ready": false});
     };
     let rows = v["running"].as_array().cloned().unwrap_or_default();
-    let first = rows.first().cloned().unwrap_or(Value::Null);
+    let hint = STRATA_PORT_HINT.lock().ok().and_then(|p| p.as_ref().copied());
+    let first = hint
+        .and_then(|port| {
+            rows.iter()
+                .find(|row| row["port"].as_u64() == Some(port as u64))
+                .cloned()
+        })
+        .or_else(|| rows.first().cloned());
+    let Some(first) = first else {
+        return json!({"running": false, "ready": false});
+    };
+    let state = first["state"].as_str().unwrap_or_default().to_string();
+    let port = first["port"]
+        .as_u64()
+        .unwrap_or(STRATA_PORT as u64)
+        .min(u16::MAX as u64) as u16;
+    let url = first["url"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let base = v1_base(&url);
+    // CLI 只报 name（启动档案名），真正的模型 id 在 /v1/models 里；探测同时确认接口真的能用
+    let probe = models_probe(&base);
+    let ready = match probe.as_ref().map(|(_, loaded)| *loaded) {
+        Some(loaded) => loaded,
+        None => matches!(state.as_str(), "ready" | "running") && port_open(port),
+    };
     json!({
-        "running": !rows.is_empty(),
+        "running": true,
+        "ready": ready,
         "count": rows.len(),
-        "port": first["port"],
-        "url": first["url"],
-        "model": first["model"],
-        "state": first["state"],
+        "port": port,
+        "url": url,
+        "base": base,
+        "state": state,
+        "model": probe
+            .map(|(id, _)| id)
+            .or_else(|| first["name"].as_str().map(str::to_string)),
         "name": first["name"],
+        "profile": first["profile"],
         "context": first["context"],
     })
+}
+
+// 停止 / 启动以后立刻重读，不要让 3 秒缓存把旧状态留给界面
+fn forget_strata_status() {
+    if let Ok(mut cache) = STRATA_NOW.lock() {
+        *cache = None;
+    }
 }
 
 fn strata_info(ctx: &Ctx, refresh: bool) -> Value {
@@ -631,6 +718,9 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     }
     // 同一个端口只能有一个实例：--restart 会先停掉正在服务的那个再按这些选择启动
     let port = free_port(a["port"].as_u64().unwrap_or(STRATA_PORT as u64) as u16);
+    if let Ok(mut hint) = STRATA_PORT_HINT.lock() {
+        *hint = Some(port);
+    }
     args.extend(["--port".into(), port.to_string()]);
     let lan = ctx
         .settings()
@@ -643,6 +733,7 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     ]);
     args.extend(["--no-tui".into(), "--yes".into(), "--restart".into(), "--output".into(), "json".into()]);
     emit(app, "strata", format!("strata {}", shell_words::join(&args)));
+    forget_strata_status();
     let mut cmd = cli.command(&args);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -721,7 +812,84 @@ fn strata_stop(ctx: &Ctx, app: &AppHandle) -> Reply {
         let _ = cli.output(&["launch".to_string(), "--stop".to_string()]);
         emit(app, "strata", "已请求停止 Strata 服务。");
     }
+    if let Ok(mut hint) = STRATA_PORT_HINT.lock() {
+        *hint = None;
+    }
+    forget_strata_status();
     Ok(strata_info(ctx, false))
+}
+
+// ------------------------------------------------------------------ 对话接到正在跑的引擎
+// 没起 llama-server 时，对话页用哪个 OpenAI 兼容地址：谁在跑就是谁的（Strata /v1、Magnitude /inference/v1）。
+// 状态栏、停止按钮和这里的地址都来自同一个 running / base，不会出现「状态在 A、对话在 B」
+fn endpoint() -> Value {
+    if let Some(cli) = strata() {
+        let running = strata_running(&cli);
+        if running["running"] == true {
+            return json!({
+                "engine": "strata",
+                "running": true,
+                "ready": running["ready"],
+                "base": running["base"],
+                "port": running["port"],
+                "model": running["model"],
+            });
+        }
+    }
+    let running = mag_running();
+    if running["running"] == true {
+        return json!({
+            "engine": "magnitude",
+            "running": true,
+            "ready": running["ready"],
+            "base": running["base"],
+            "port": running["port"],
+            "model": running["model"],
+        });
+    }
+    json!({"engine": Value::Null, "running": false, "ready": false})
+}
+
+// 加速引擎不返回 CORS 头，前端直接 fetch 会被浏览器拦下：对话请求由后端代转，
+// 流式结果仍走 api-stream 事件（和第三方 API 共用前端那套读取逻辑），中止走 api_abort
+fn stream(app: &AppHandle, a: &Value) -> Reply {
+    let id = a["reqId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("缺少请求编号")?
+        .to_string();
+    let target = endpoint();
+    if target["running"] != true {
+        return Err("加速引擎还没运行，先在「运行」页启动模型".into());
+    }
+    let base = target["base"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("引擎地址无效")?;
+    let mut body = a["body"].clone();
+    if !body.is_object() {
+        return Err("请求体必须为对象".into());
+    }
+    if let Some(model) = target["model"].as_str().filter(|s| !s.is_empty()) {
+        body["model"] = json!(model);
+    }
+    body["stream"] = json!(true);
+    let rx = crate::agent::api::reserve(&id)?;
+    let reply = crate::agent::api::forward(
+        format!("{base}/chat/completions"),
+        None,
+        body,
+        rx,
+        |kind, text| {
+            app.emit(
+                "api-stream",
+                json!({"id": id, "kind": kind, "text": text}),
+            )
+            .map_err(|e| e.to_string())
+        },
+    );
+    crate::agent::api::release(&id);
+    reply
 }
 
 // ------------------------------------------------------------------ Strata 专用模型（Hugging Face 实际文件清单）
@@ -1289,6 +1457,7 @@ fn cancel(a: &Value) -> Reply {
 struct Mag {
     child: Child,
     port: u16,
+    model: Value,
 }
 
 static MAG: LazyLock<Mutex<Option<Mag>>> = LazyLock::new(|| Mutex::new(None));
@@ -1384,6 +1553,7 @@ fn mag_running() -> Value {
             "ready": port_open(port),
             "port": port,
             "base": format!("http://127.0.0.1:{port}/inference/v1"),
+            "model": running.model,
         });
     }
     json!({"running": false})
@@ -1617,7 +1787,11 @@ fn mag_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
             ),
         }
     }
-    *MAG.lock().unwrap() = Some(Mag { child, port });
+    *MAG.lock().unwrap() = Some(Mag {
+        child,
+        port,
+        model: loaded.clone(),
+    });
     Ok(json!({
         "engine": "magnitude", "ok": true, "port": port,
         "base": format!("http://127.0.0.1:{port}/inference/v1"),
@@ -1665,6 +1839,8 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Option<Reply>
         "accel_cancel" => cancel(a),
         "accel_run" => run(ctx, app, a),
         "accel_stop" => stop(ctx, app, a),
+        "accel_endpoint" => Ok(endpoint()),
+        "accel_stream" => stream(app, a),
         "accel_status" => Ok(json!({
             "strata": strata()
                 .map(|c| strata_running(&c))
@@ -1678,6 +1854,14 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Option<Reply>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_address_always_points_at_the_openai_path() {
+        // CLI 报的是根地址，界面展示和对话转发都用带 /v1 的那个
+        assert_eq!(v1_base("http://127.0.0.1:8080"), "http://127.0.0.1:8080/v1");
+        assert_eq!(v1_base("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/v1");
+        assert_eq!(v1_base("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080/v1");
+    }
 
     #[test]
     fn strata_files_live_under_the_configured_model_dir() {

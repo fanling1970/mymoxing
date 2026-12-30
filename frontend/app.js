@@ -72,6 +72,7 @@ const S = {
   accelPack: null, // 选中的专用模型
   accelRun: null, // 正在启动的引擎
   accelBusy: false, // 安装 / 更新进行中
+  accelChat: null, // 加速引擎在跑时的对话地址（后端给的含 /v1 或 /inference/v1 的完整地址）
   scanned: false, // 本机模型目录是否已自动扫描过
 };
 
@@ -620,15 +621,23 @@ function accelBtn(x, engine) {
   const newer = x.latest && x.version && x.latest !== x.version;
   return `<button class="btn sm" data-act="accelCheck">检查更新</button>${newer ? `<button class="btn sm primary" data-act="accelInstall" data-engine="${engine}">更新到 ${esc(x.latest)}</button>` : ''}`;
 }
-// 引擎自己的运行状态（不占用 llama-server 的状态栏）
+// 引擎自己报的 state（Strata 是 ready / starting 这类英文）翻成界面上一句话
+function accelState(state, ready) {
+  if (ready) return '运行中 · 已就绪';
+  const s = String(state || '').toLowerCase();
+  if (/^(load|start|prepar|tun|ready)/.test(s)) return '正在加载模型…';
+  if (/^(stop|exit|idle)/.test(s)) return '已停止';
+  return '正在启动…';
+}
+// 引擎自己的运行状态（不占用 llama-server 的状态栏）：运行中 / 已就绪 + 访问地址 + 停止
 function accelRunning(x, engine) {
   const r = x?.running;
   if (!r?.running) return '';
+  const ready = r.ready !== false;
   const base = r.base || (r.port ? `http://127.0.0.1:${r.port}${engine === 'magnitude' ? '/inference/v1' : '/v1'}` : '');
-  const state = engine === 'magnitude'
-    ? r.ready === false ? '正在启动服务' : '运行中'
-    : r.state === 'running' ? '运行中' : esc(r.state || '启动中');
-  return `<div class="accel-run"><span class="pulse ${r.ready === false ? '' : 'live'}"></span><b>${state}</b>
+  const state = engine === 'magnitude' ? (ready ? '运行中 · 已就绪' : '正在启动服务…') : accelState(r.state, ready);
+  return `<div class="accel-run"><span class="pulse ${ready ? 'live' : ''}"></span><b>${state}</b>
+    ${r.model ? `<span class="muted" style="font-size:12px">${esc(r.model)}</span>` : ''}
     ${base ? `<code class="mono" style="font-size:12px">${esc(base)}</code>` : ''}
     <button class="btn sm" data-act="accelStop" data-engine="${engine}" style="margin-left:auto">停止</button></div>`;
 }
@@ -688,7 +697,7 @@ function accelHtml() {
   const cards = {
     strata: `<div class="accel-card">
       <div class="accel-title"><b>Strata 引擎</b><span class="tag">开源</span></div>
-      <p>专门跑大 MoE 模型：常用的专家放显卡，其余放内存和硬盘，显存小也能跑大模型，常比默认引擎快。只支持它自己列表里的模型；显卡要 NVIDIA、AMD 或部分 Intel 显卡（macOS 走 Metal）。模型文件原地使用；第一次运行会自动下载适合你显卡的推理核心（几百 MB 到 1 GB）。</p>
+      <p>专门跑大 MoE 模型：常用的专家放显卡，其余放内存和硬盘，显存小也能跑大模型，常比默认引擎快。只支持它自己列表里的模型；显卡要 NVIDIA、AMD 或部分 Intel 显卡（macOS 走 Metal）。模型文件原地使用；第一次运行会自动下载适合你显卡的推理核心（几百 MB 到 1 GB）。服务起在 <code class="mono">http://127.0.0.1:${st?.port || 8080}/v1</code>（OpenAI 兼容），跑起来以后对话页直接用它。</p>
       <div class="accel-ver"><span class="muted">${accelVer(st, pending)}</span>${accelBtn(st, 'strata')}</div>
       ${accelRunning(st, 'strata')}
       <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最快的设置，可能再快一些。每个模型第一次要多等一会儿，调好的结果会记住，以后启动不用再等）</span></label>
@@ -700,11 +709,11 @@ function accelHtml() {
     </div>`,
     magnitude: `<div class="accel-card">
       <div class="accel-title"><b>Magnitude 引擎</b><span class="tag">开源</span></div>
-      <p>把模型分摊到显卡、内存和硬盘；服务起在 <code class="mono">http://127.0.0.1:10100/inference/v1</code>（OpenAI 兼容）。模型文件原地扫描，不复制不重下；第一次运行要先评估几分钟。</p>
+      <p>把模型分摊到显卡、内存和硬盘；服务起在 <code class="mono">http://127.0.0.1:${mg?.port || 10100}/inference/v1</code>（OpenAI 兼容）。模型文件原地扫描，不复制不重下；第一次运行要先评估几分钟。</p>
       <div class="accel-ver"><span class="muted">${accelVer(mg, pending)}</span>${accelBtn(mg, 'magnitude')}</div>
       ${accelRunning(mg, 'magnitude')}
       <button class="btn block" data-act="accelRun" data-engine="magnitude" ${busy || !S.run.path || !mg?.installed ? 'disabled' : ''}>${S.accelRun?.engine === 'magnitude' ? '正在启动…' : '用 Magnitude 运行这个模型'}</button>
-      <div class="muted" style="font-size:12px">选中的模型所在文件夹会加进 Magnitude 的扫描目录，然后用 <code class="mono">magnitude models load</code> 加载。桌面版也在跑时，它会优先接管 10100 端口。</div>
+      <div class="muted" style="font-size:12px">选中的模型所在文件夹会加进 Magnitude 的扫描目录，然后用 <code class="mono">magnitude models load</code> 加载。桌面版也在跑时，它会优先接管 ${mg?.port || 10100} 端口。</div>
     </div>`,
   };
   return `<section class="card accel"><details data-open="accelOpen" ${S.run.accelOpen ? 'open' : ''}><summary>加速引擎</summary>
@@ -731,6 +740,11 @@ function pageRun() {
   const g = primaryGpu();
   const h = S.overview?.hardware;
   const runningThis = sv.running && sv.model_path === r.path;
+  // 选中的是 Strata 专用模型时，运行状态由加速引擎自己报（不占 llama-server 的）
+  const strataLive = pack ? S.accel?.strata?.running : null;
+  const runningPack = !!(strataLive?.running);
+  const runningReady = runningThis ? sv.ready : !!strataLive?.ready;
+  const runningNow = runningThis || runningPack;
   if (S.accel === undefined) {
     S.accel = null;
     invoke('accel_info').then((v) => { S.accel = v; if (S.page === 'run') render(); }).catch(() => {});
@@ -822,7 +836,7 @@ function pageRun() {
   return `<div class="page">
     ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
     <div class="page-head">
-      <div class="stack" style="gap:6px"><div class="muted" style="font-size:13px">${runningThis ? (sv.ready ? '正在运行' : '正在加载') : '准备运行'}</div>
+      <div class="stack" style="gap:6px"><div class="muted" style="font-size:13px">${runningNow ? (runningReady ? '正在运行' : '正在加载') : '准备运行'}</div>
         <label class="sr" for="runSel">选择模型</label><select id="runSel" class="input" data-change="runSel" style="font-size:15px;font-weight:600;max-width:640px">${opts}</select></div>
       <button class="btn" data-act="go" data-page="models">管理模型</button>
     </div>
@@ -843,7 +857,9 @@ function pageRun() {
         ${runningThis
           ? `<button class="btn lg block" data-act="stopModel">停止模型</button>${sv.ready ? '<button class="btn primary lg block" data-act="go" data-page="chat">开始对话</button>' : ''}`
           : pack
-            ? `<button class="btn primary lg block" data-act="accelRun" data-engine="strata" data-family="${esc(pack.family)}" data-model="${esc(pack.model)}" ${S.accelRun || !S.accel?.strata?.installed ? 'disabled' : ''}>${S.accelRun ? '正在启动…' : '用 Strata 运行这个模型'}</button>`
+            ? runningPack
+              ? `<button class="btn lg block" data-act="accelStop" data-engine="strata">停止模型</button>${strataLive?.ready ? '<button class="btn primary lg block" data-act="go" data-page="chat">开始对话</button>' : ''}`
+              : `<button class="btn primary lg block" data-act="accelRun" data-engine="strata" data-family="${esc(pack.family)}" data-model="${esc(pack.model)}" ${S.accelRun || !S.accel?.strata?.installed ? 'disabled' : ''}>${S.accelRun ? '正在启动…' : '用 Strata 运行这个模型'}</button>`
             : `<button class="btn primary lg block" data-act="startModel" ${r.starting || !S.engine || !p ? 'disabled' : ''}>${r.starting ? '正在启动…' : sv.running ? '切换到这个模型' : '启动模型'}</button>`}
       </section>
     </div>`}
@@ -986,9 +1002,9 @@ function crashBanner() {
 function chatPlaceholder() {
   if (S.chatMedia === 'image') return S.pending?.some((a) => a.kind === 'image') ? '说说要怎么改这张图，例如：把背景换成海边' : '描述你想要的画面，或者附一张图说怎么改';
   if (S.chatMedia === 'video') return '描述视频里发生的事，例如：海浪拍打礁石，日落，镜头缓慢推进';
-  const sv = S.server;
-  if (usingApi() || sv.ready) return S.useComputer ? '告诉它要在电脑上做什么，例如：打开记事本写一首诗' : '问点什么（Enter 发送，Shift+Enter 换行）';
-  if (sv.running) return '模型加载中…';
+  const local = localServer();
+  if (usingApi() || local.ready) return S.useComputer ? '告诉它要在电脑上做什么，例如：打开记事本写一首诗' : '问点什么（Enter 发送，Shift+Enter 换行）';
+  if (local.running) return '模型加载中…';
   if (S.pausedChat) return '对话模型已暂停（显存让给了画图），直接发消息会自动重新启动';
   return '点左上角的模型名，选一个本地模型就会自动加载；画图、做视频不用加载';
 }
@@ -998,7 +1014,7 @@ function pageChat() {
     else S.chatId = S.chats[0].id;
   }
   const c = curChat();
-  const sv = S.server;
+  const local = localServer();
   const sumAt = c.summary?.upto || 0;
   const sumBar = (i) => (i === sumAt && sumAt > 0
     ? `<details class="sum-bar"><summary>以上 ${sumAt} 条消息已压缩成摘要（模型现在只记得摘要，你仍然可以往上翻看原文）</summary><div>${esc(c.summary.text)}</div></details>`
@@ -1014,8 +1030,8 @@ function pageChat() {
         )
         .join('')
     : `<div class="welcome"><h1>有什么可以帮你？</h1><p>模型完全在你的电脑上运行，对话内容不会上传。</p></div>`;
-  const status = sv.running
-    ? `<span class="pulse ${sv.ready ? 'live' : ''}"></span>${esc(sv.model_name)}${sv.ready ? '' : '（加载中）'}`
+  const status = local.running
+    ? `<span class="pulse ${local.ready ? 'live' : ''}"></span>${esc(local.name)}${local.ready ? '' : '（加载中）'}`
     : `<span class="pulse" style="background:#B5AFA1"></span>${S.pausedChat ? '对话模型已暂停（显存让给了画图）' : '还没有启动模型'}`;
   return `<div class="chat-wrap">
     ${chatListWrap()}
@@ -1266,8 +1282,9 @@ function renderSide() {
     if (S.page === p) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
   });
-  $('#run-dot').classList.toggle('hidden', !S.server.running && !S.run.starting);
-  $('#run-dot').classList.toggle('busy', S.run.starting || (S.server.running && !S.server.ready));
+  const live = S.accelChat;
+  $('#run-dot').classList.toggle('hidden', !S.server.running && !S.run.starting && !live?.running);
+  $('#run-dot').classList.toggle('busy', S.run.starting || (S.server.running && !S.server.ready) || (live?.running && !live.ready));
 }
 
 function render() {
@@ -1317,6 +1334,8 @@ function go(page) {
     const box = $('#msgs');
     if (box) box.scrollTop = box.scrollHeight;
   }
+  // 对话 / Agent 页要看加速引擎是不是在跑（没起 llama-server 时对话直接用它）
+  if (page === 'chat' || page === 'agent') refreshAccelChat();
 }
 
 // ------------------------------------------------------------------ 数据
@@ -1324,6 +1343,22 @@ async function loadOverview(refresh = false) {
   S.overview = await call('get_overview', { refresh });
   S.engine = S.overview.engine;
   if (S.page === 'overview') render();
+}
+// 加速引擎（Strata / Magnitude）在跑时，对话要接到它的 OpenAI 兼容地址：
+// 地址、端口和状态都取后端的同一份结论，llama-server 优先
+async function refreshAccelChat() {
+  const before = JSON.stringify(S.accelChat);
+  if (S.server.running) S.accelChat = null;
+  else {
+    const v = await invoke('accel_endpoint').catch(() => null);
+    S.accelChat = v?.running && v.base ? v : null;
+  }
+  const changed = before !== JSON.stringify(S.accelChat);
+  if (changed) {
+    renderSide();
+    if (S.page === 'chat' || S.page === 'agent') render();
+  }
+  return changed;
 }
 async function loadCatalog() {
   S.catalog = await call('get_catalog');
@@ -1660,11 +1695,13 @@ const actions = {
     }
     r.starting = false;
     S.server = await invoke('server_status');
+    await refreshAccelChat();
     render();
   },
   stopModel: async () => {
     await call('stop_model');
     S.server = await invoke('server_status');
+    await refreshAccelChat();
     render();
   },
   copyApi: () => {
@@ -1868,6 +1905,7 @@ const actions = {
     const engine = d.engine === 'magnitude' ? 'magnitude' : 'strata';
     await call('accel_stop', { engine }).catch(() => {});
     S.accel = await call('accel_info').catch(() => S.accel);
+    await refreshAccelChat();
     render();
     toast('已停止');
   },
@@ -1915,6 +1953,14 @@ const actions = {
         tune: engine === 'strata' ? !!S.accelTune : false,
       });
       S.accel = await call('accel_info').catch(() => S.accel);
+      // 这次启动的结果就是最准的地址：CLI 的 --status 有一点延迟，先用它顶上，轮询随后校正
+      const pack = (S.accelModels || []).find((x) => x.family === family && x.model === model);
+      const live = { engine, running: true, ready: true, base: r.base, port: r.port, model: pack?.title || model || r.model || null };
+      const cur = engine === 'strata' ? S.accel?.strata : S.accel?.magnitude;
+      if (cur && !cur.running?.running) cur.running = { ...live, state: 'ready' };
+      S.accelChat = live;
+      await refreshAccelChat();
+      if (!S.accelChat) S.accelChat = live;
       toast(`${engine === 'strata' ? 'Strata' : 'Magnitude'} 已运行：${r.base}`, 5000);
     } catch {}
     finally {
@@ -2126,6 +2172,12 @@ setInterval(async () => {
     if (before !== JSON.stringify([v.strata, v.magnitude])) render();
   } catch {}
 }, 6000);
+// 对话 / Agent 页：没有 llama-server 时定时核对加速引擎还在不在跑，停了就回到「还没有启动模型」
+setInterval(() => {
+  if (S.page !== 'chat' && S.page !== 'agent') return;
+  if (S.server.running || usingApi()) return;
+  refreshAccelChat();
+}, 8000);
 
 // 加载中每秒刷新一次进度（只更新进度框，不整页重绘）
 setInterval(async () => {
@@ -2232,6 +2284,8 @@ setInterval(async () => {
     try { S.version = await window.__TAURI__.app.getVersion(); } catch {}
     S.server = await invoke('server_status');
   } catch {}
+  // 上次没关掉的 Strata / Magnitude 还在服务时，对话页开机就能接上（不拖慢启动）
+  refreshAccelChat().catch(() => {});
   renderSide();
   await loadOverview(false).catch(() => {});
   loadLocal().catch(() => {});
