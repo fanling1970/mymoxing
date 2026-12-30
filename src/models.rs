@@ -75,7 +75,7 @@ fn sig(path: &Path) -> Option<Value> {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     Some(json!({"size": meta.len(), "mtime": mtime}))
 }
@@ -225,7 +225,7 @@ fn dir_mtime(dir: &Path) -> u64 {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 fn walk_cached(
