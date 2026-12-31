@@ -309,8 +309,15 @@ pub(crate) fn offload(size: u64, blocks: u64, experts: u64, vram: u64) -> (Optio
         return (Some(999), None);
     }
     if experts > 0 {
-        let k = ((size - vram) * blocks / size).clamp(1, blocks);
-        (Some(999), Some(k))
+        // 留 1/3 显存 + 1 GB 给 KV、计算缓冲和桌面（和官方一样保守，
+        // 26.8 GB 模型配 16 GB 卡算出来约 25 层专家留 CPU，和官方一致）
+        let eff = vram.saturating_sub(vram / 3).saturating_sub(1u64 << 30);
+        let k = if size > eff {
+            ((size - eff) * blocks / size).clamp(1, blocks)
+        } else {
+            0
+        };
+        (Some(999), if k > 0 { Some(k) } else { None })
     } else {
         (None, None)
     }
@@ -339,14 +346,11 @@ pub fn launch_args(
         "127.0.0.1"
     };
     let model_path = clean_path(path);
-    let mut args = vec![
-        "-m".into(),
-        model_path.clone(),
-        "--host".into(),
-        host.into(),
-        "--port".into(),
-        port.to_string(),
-    ];
+    // 参数顺序和官方命令一致：-m --mmproj -ngl --n-cpu-moe -c -np -fa --jinja -b -ub --host --port
+    let mut args = vec!["-m".into(), model_path.clone()];
+    if let Some(p) = mmproj.filter(|p| !p.is_empty() && level < 4) {
+        args.extend(["--mmproj".into(), clean_path(p)]);
+    }
     // 显存卸载（和官方命令一致）：-ngl 999 + 必要时 --n-cpu-moe
     if cfg["engine_cpu"] != true {
         if let Some(n) = ngl {
@@ -366,6 +370,26 @@ pub fn launch_args(
     if cfg["engine_cpu"] == true && !has(&["-ngl", "--gpu-layers", "--n-gpu-layers"]) {
         args.extend(["-ngl".into(), "0".into()]);
     }
+    // 同时处理几个请求（-np）：默认 1，和官方截图一致；设了就按设置走
+    if !has(&["-np", "--parallel"]) {
+        let np = cfg["parallel"].as_u64().unwrap_or(1).clamp(1, 4);
+        args.extend(["-np".into(), np.to_string()]);
+    }
+    let fa = cfg["perf_fa"] != "off" && level < 2;
+    if !has(&["-fa", "--flash-attn"]) {
+        // 和官方一致：开着就写 auto（让 llama.cpp 按后端能力决定），关了才写 off
+        args.extend(["-fa".into(), if fa { "auto" } else { "off" }.into()]);
+    }
+    // Jinja 模板：让新版聊天模板（Qwen / Gemma 等）按官方命令带上
+    if !has(&["--jinja"]) {
+        args.push("--jinja".into());
+    }
+    if level >= 5 {
+        args.extend(["-b".into(), "128".into(), "-ub".into(), "64".into()]);
+    } else if !has(&["-b", "--batch-size", "-ub", "--ubatch-size"]) {
+        // 和官方一致：批大小 2048
+        args.extend(["-b".into(), "2048".into(), "-ub".into(), "2048".into()]);
+    }
     if let Some(devices) = cfg["gpu_devices"]
         .as_array()
         .filter(|v| !v.is_empty() && cfg["engine_cpu"] != true)
@@ -381,15 +405,7 @@ pub fn launch_args(
             ]);
         }
     }
-    // Jinja 模板：让新版聊天模板（Qwen / Gemma 等）按官方命令带上
-    if !has(&["--jinja"]) {
-        args.push("--jinja".into());
-    }
-    // 同时处理几个请求（-np）：默认 1，和官方截图一致；设了就按设置走
-    if !has(&["-np", "--parallel"]) {
-        let np = cfg["parallel"].as_u64().unwrap_or(1).clamp(1, 4);
-        args.extend(["-np".into(), np.to_string()]);
-    }
+    args.extend(["--host".into(), host.into(), "--port".into(), port.to_string()]);
     // 加载方式：never = --no-mmap（整文件读进内存）；auto = 小模型（≤16 GB）不走映射，
     // 大模型保留默认映射，避免内存不够时启动失败；always = 始终用映射
     let no_mmap = match cfg["load_mode"].as_str().unwrap_or("auto") {
@@ -402,29 +418,19 @@ pub fn launch_args(
     if no_mmap && !has(&["--no-mmap", "--mmap"]) {
         args.push("--no-mmap".into());
     }
-    let fa = cfg["perf_fa"] != "off" && level < 2;
-    if !has(&["-fa", "--flash-attn"]) {
-        args.extend(["-fa".into(), if fa { "on" } else { "off" }.into()]);
-    }
+    // KV 缓存精度：f16 是 llama.cpp 默认值，不写（和官方一致）；用户调成 Q8/Q4 才写
     let kv = if level >= 1 {
         "f16"
     } else {
         cfg["perf_kv"].as_str().unwrap_or("f16")
     };
-    if !has(&["-ctk", "--cache-type-k"]) {
-        args.extend(["-ctk".into(), kv.into()]);
-    }
-    if !has(&["-ctv", "--cache-type-v"]) {
-        args.extend(["-ctv".into(), if fa { kv } else { "f16" }.into()]);
-    }
-    if level >= 5 {
-        args.extend(["-b".into(), "128".into(), "-ub".into(), "64".into()]);
-    } else if !has(&["-b", "--batch-size", "-ub", "--ubatch-size"]) {
-        // 和官方一致：批大小 2048
-        args.extend(["-b".into(), "2048".into(), "-ub".into(), "2048".into()]);
-    }
-    if let Some(p) = mmproj.filter(|p| !p.is_empty() && level < 4) {
-        args.extend(["--mmproj".into(), clean_path(p)]);
+    if kv != "f16" {
+        if !has(&["-ctk", "--cache-type-k"]) {
+            args.extend(["-ctk".into(), kv.into()]);
+        }
+        if !has(&["-ctv", "--cache-type-v"]) {
+            args.extend(["-ctv".into(), kv.into()]);
+        }
     }
     args.extend(extra);
     Ok(args)
@@ -444,7 +450,7 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     let len = a["ctx"]
         .as_u64()
         .filter(|v| *v > 0)
-        .unwrap_or_else(|| model["plan"]["ctx"].as_u64().unwrap_or(4096));
+        .unwrap_or_else(|| model["plan"]["ctx"].as_u64().unwrap_or(32768));
     let saved = ctx.read("custom_args", json!({}))?;
     custom(saved[path].as_str().unwrap_or(""))?;
     stop();

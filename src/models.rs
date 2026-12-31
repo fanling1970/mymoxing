@@ -497,7 +497,7 @@ fn preview(ctx: &Ctx, a: &Value) -> Reply {
     let mut launch = crate::engine::launch_args(
         &s,
         path,
-        m["plan"]["ctx"].as_u64().unwrap_or(8192),
+        m["plan"]["ctx"].as_u64().unwrap_or(32768),
         port,
         level,
         m["mmproj"].as_str().filter(|_| a["vision"] != false),
@@ -519,7 +519,18 @@ fn preview(ctx: &Ctx, a: &Value) -> Reply {
     }
     let editable_args = shell_words::join(editable);
     launch.insert(0, "llama-server".into());
-    let cmd = shell_words::join(launch);
+    // 显示用：和官方命令一样，路径不加引号（只有含空格的才加）
+    let cmd = launch
+        .iter()
+        .map(|t| {
+            if t.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
+                format!("'{t}'")
+            } else {
+                t.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     Ok(
         json!({"model":m,"plan":m["plan"],"command":cmd,"custom_args":args,"editable_args":editable_args}),
     )
