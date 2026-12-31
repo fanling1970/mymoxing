@@ -421,6 +421,33 @@ fn remove(ctx: &Ctx, a: &Value) -> Reply {
     })?;
     Ok(Value::Null)
 }
+/// 每种量化类型的每权重比特数（bpw）。按 Unsloth 官方实测数据校准
+/// （Gemma 3 27B 各量化的文件大小换算，见 unsloth.ai 文档），取值略偏高，
+/// 显存估算宁可保守一点。UD-（Unsloth 动态量化）敏感层保持高精度，比同级标准量化略大
+fn quant_bpw(q: &str) -> f64 {
+    let base = match q.trim_start_matches("UD-") {
+        "F32" => 32.0,
+        "F16" | "BF16" => 16.0,
+        "Q8_0" | "Q8" => 8.5,
+        "Q6_K" => 6.5,
+        "Q5_K_XL" => 5.6,
+        "Q5_K_M" | "Q5_K_S" | "Q5_0" | "Q5_1" => 5.5,
+        "Q4_K_XL" | "Q4_K_M" => 4.8,
+        "IQ4_XS" => 4.7,
+        "Q4_K_S" | "Q4_0" | "Q4_1" => 4.6,
+        "IQ3_XXS" => 3.1,
+        "Q3_K_XL" => 3.8,
+        "Q3_K_L" | "Q3_K_M" => 3.7,
+        "Q3_K_S" => 3.4,
+        "IQ2_M" => 2.8,
+        "Q2_K_XL" => 3.0,
+        "Q2_K" | "Q2_K_S" => 2.8,
+        "IQ2_XS" | "IQ2_XXS" => 2.3,
+        "IQ1_S" | "IQ1_M" | "TQ1_0" => 1.9,
+        _ => 4.8,
+    };
+    if q.starts_with("UD-") { base + 0.2 } else { base }
+}
 pub fn catalog(ctx: &Ctx) -> Reply {
     let src: Value =
         serde_json::from_str(include_str!("../assets/catalog.json")).map_err(|e| e.to_string())?;
@@ -431,11 +458,7 @@ pub fn catalog(ctx: &Ctx) -> Reply {
         let mut best = None;
         for q in m["quants"].as_array().ok_or("量化列表损坏")? {
             let q = q.as_str().ok_or("量化名称无效")?;
-            let bits = if q == "F16" {
-                16.
-            } else {
-                q.chars().find_map(|c| c.to_digit(10)).unwrap_or(4) as f64 + 0.65
-            };
+            let bits = quant_bpw(q);
             let gb = m["size_gb"][q]
                 .as_f64()
                 .unwrap_or(m["params_b"].as_f64().unwrap_or(1.) * bits / 8.);
