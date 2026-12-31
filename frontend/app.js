@@ -963,7 +963,7 @@ function pageRun() {
 
   // 一个模型都没有：先告诉人怎么开始
   if (!locals.length && !packs.length && !(S.strataFiles || []).length) {
-    return `<div class="page">
+    return `<div class="page run-page">
       ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
       <div class="page-head"><h1>运行</h1><button class="btn" data-act="go" data-page="models">管理模型</button></div>
       ${engineBox}
@@ -1005,7 +1005,7 @@ function pageRun() {
     ${r.starting || (runningThis && !sv.ready) ? `<section class="card loadcard" id="loadcard" aria-live="polite">${loadHtml()}</section>` : ''}
     ${r.engine === 'strata' ? runStrataHtml(info, strataLive, runningPack) : r.engine === 'magnitude' ? runMagnitudeHtml() : runLlamaView(r, sv, p, m)}`;
 
-  return `<div class="page">
+  return `<div class="page run-page">
     ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
     <div class="page-head"><h1>运行</h1><button class="btn" data-act="go" data-page="models">管理模型</button></div>
     ${engineBox}

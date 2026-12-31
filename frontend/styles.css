@@ -161,6 +161,7 @@ code, pre, .code-font { font-family: var(--mono); }
 /* ---------------- 主区 */
 .main { flex: 1; min-width: 0; overflow-y: auto; }
 .page { max-width: 1040px; margin: 0 auto; padding: 22px 28px 40px; display: flex; flex-direction: column; gap: 16px; }
+.page.run-page { max-width: none; padding: 22px 28px 40px; }
 .page-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; }
 h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
 h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.005em; }
