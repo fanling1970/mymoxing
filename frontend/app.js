@@ -646,12 +646,17 @@ function accelRunning(x, engine) {
     <button class="btn sm" data-act="accelStop" data-engine="${engine}" style="margin-left:auto">停止</button></div>`;
 }
 // Strata 专用模型清单按需读取（后端缓存 10 分钟）；模型页「Strata 模型」和运行页共用
+// 加载中 = null，读到 = 数组，读失败 = [] 并记 S.accelModelsErr（失败后可重试，
+// 失败不能当成「没有模型」，否则运行页会把正在运行的模型显示成「还没有可选的 Strata 模型」）
 function loadAccelModels(refresh = false) {
+  if (S.accelModelsLoading) return;
   if (!refresh && S.accelModels !== undefined && S.accelModels !== null) return;
+  S.accelModelsLoading = true;
   S.accelModels = null;
   invoke('accel_models', { engine: 'strata', refresh })
-    .then((v) => { S.accelModels = v; render(); })
-    .catch(() => { S.accelModels = []; render(); });
+    .then((v) => { S.accelModels = Array.isArray(v) ? v : []; S.accelModelsErr = false; })
+    .catch(() => { S.accelModels = []; S.accelModelsErr = true; })
+    .finally(() => { S.accelModelsLoading = false; render(); });
 }
 // 模型页「Strata 模型」：Strata 官方优化过的模型下载列表，按家族分组，可断点续传；下载完在运行页选它运行
 function strataPacksPane() {
@@ -746,6 +751,14 @@ function runModelOptions(engine) {
     const files = (S.strataFiles || []).map(
       (f) => `<option value="${esc(f.path)}" ${S.run.path === f.path ? 'selected' : ''}>${esc(f.name)}${f.bytes ? ` · ${fmtGB(f.bytes)}` : ''}</option>`,
     );
+    // 清单还没读到（或读失败）时，当前选中的 Strata 模型不在列表里：
+    // 补一个占位项，别让下拉看起来只剩一个模型、把正在运行的模型丢掉
+    const cur = String(S.run.path || '');
+    if (cur.startsWith('strata|') && !packs.some((o) => o.includes(`value="strata|${esc(cur.slice(7))}"`))) {
+      packs.push(`<option value="${esc(cur)}" selected>${esc(cur.slice(7))}（清单未读到）</option>`);
+    } else if (cur && !files.some((o) => o.includes(`value="${esc(cur)}"`))) {
+      files.push(`<option value="${esc(cur)}" selected>${esc(cur.split(/[\\/]/).pop() || cur)}（清单未读到）</option>`);
+    }
     return packs.concat(files).join('');
   }
   return (S.local || [])
@@ -822,7 +835,11 @@ function runStrataHtml(info, live, runningPack) {
           <button class="btn block" data-act="pickStrataFile">选择模型文件...</button>
         </div>
       </section>`
-    : `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">还没有可选的 Strata 模型</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">到「模型 → Strata 模型」下载一个 Strata 专用模型，或者点「选择模型文件...」用你硬盘上已有的 .strata / .gguf。</div></section>`;
+    : S.accelModels === null
+      ? `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">正在读取 Strata 模型清单…</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">清单来自 Hugging Face，第一次读取要等几秒；读到后这里会显示选中模型的说明和状态。</div></section>`
+      : S.accelModelsErr
+        ? `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">没能读到 Strata 的模型清单</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">网络或镜像设置有问题时会出现这种情况；正在运行的模型不受影响，重试一下就能恢复列表。</div><div class="row" style="margin-top:4px"><button class="btn sm" data-act="reloadAccelModels">重试</button></div></section>`
+        : `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">还没有可选的 Strata 模型</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">到「模型 → Strata 模型」下载一个 Strata 专用模型，或者点「选择模型文件...」用你硬盘上已有的 .strata / .gguf。</div></section>`;
   const runArgs = info?.isPack ? `data-family="${esc(info.family)}" data-model="${esc(info.model)}"` : `data-path="${esc(String(S.run.path || ''))}"`;
   const right = `<section class="card side-card stack" style="gap:20px" aria-label="运行设置">
     <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度</div>
@@ -954,11 +971,13 @@ function pageRun() {
   const packs = S.accelModels || [];
   // 引擎还没选过：按当前选中的模型推断（strata| / .strata => Strata，否则默认 llama.cpp）
   if (!r.engine) r.engine = isStrataPath(r.path) ? 'strata' : 'llama';
-  // 还没选模型：给当前引擎选一个能跑的
+  // 还没选模型：给当前引擎选一个能跑的（清单还在读时先不抢选，等读完再选，别把用户的选择顶掉）
   if (!r.path) {
     if (r.engine === 'strata') {
-      const first = packs.find((x) => x.installed) || packs[0] || (S.strataFiles || [])[0];
-      r.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
+      if (Array.isArray(S.accelModels)) {
+        const first = packs.find((x) => x.installed) || packs[0] || (S.strataFiles || [])[0];
+        r.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
+      }
     } else r.path = locals[0]?.path || null;
   }
   // 设置里换了模型目录、或模型被删掉：选中的路径不在当前引擎的列表里就回到第一个
@@ -1013,8 +1032,8 @@ function pageRun() {
     </div>
   </section>`;
 
-  // 一个模型都没有：先告诉人怎么开始
-  if (!locals.length && !packs.length && !(S.strataFiles || []).length) {
+  // 一个模型都没有：先告诉人怎么开始（清单还在读时不算「没有」）
+  if (Array.isArray(S.accelModels) && !locals.length && !packs.length && !(S.strataFiles || []).length) {
     return `<div class="page run-page">
       ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
       <div class="page-head"><h1>运行</h1><button class="btn" data-act="go" data-page="models">管理模型</button></div>

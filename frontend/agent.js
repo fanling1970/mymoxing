@@ -558,6 +558,33 @@ function pruneScreenshots(convo) {
 }
 
 // 一次请求：流式读取文字、思考过程和工具调用
+// 工具参数的 JSON 解析：模型生成长参数时可能在半截截断（流式结束、长度上限），
+// 先原样解析，失败再尝试补全尾部（补引号、补闭合括号）救回来；救不回来才算参数错误
+function parseToolArgs(raw) {
+  if (!raw) return {};
+  try { return sanitizeDeep(JSON.parse(raw)); } catch {}
+  // 截断修复：去掉尾部未完成的转义，再按括号深度补全
+  let s = raw.trim();
+  if (/\\$/.test(s)) s = s.slice(0, -1);
+  if (/\\u[0-9a-fA-F]{0,3}$/.test(s)) s = s.slice(0, -2).replace(/\\u[0-9a-fA-F]*$/, '');
+  const stack = [];
+  let inStr = false, esc = false;
+  for (const ch of s) {
+    if (esc) { esc = false; continue; }
+    if (ch === '\\') { esc = true; continue; }
+    if (ch === '"') inStr = !inStr;
+    else if (!inStr && (ch === '{' || ch === '[')) stack.push(ch);
+    else if (!inStr && (ch === '}' || ch === ']')) stack.pop();
+  }
+  if (inStr) s += '"';
+  while (stack.length) {
+    const open = stack.pop();
+    s += open === '{' ? '}' : ']';
+  }
+  try { return sanitizeDeep(JSON.parse(s)); } catch {}
+  return null;
+}
+
 async function streamOnce(convo, tools, ai, mi, meter, opt = {}) {
   const signal = opt.signal || S.abort.signal;
   const update = opt.update || updateStreamingMessage;
@@ -582,42 +609,45 @@ async function streamOnce(convo, tools, ai, mi, meter, opt = {}) {
   let finish = '';
   const calls = [];
   const sep = ai.content ? '\n\n' : '';
+  const processLine = (line) => {
+    const l = line.trim();
+    if (!l.startsWith('data:')) return;
+    const payload = l.slice(5).trim();
+    if (payload === '[DONE]') return;
+    let j;
+    try { j = JSON.parse(payload); } catch { return; }
+    if (j.timings) meter.timings = j.timings;
+    const ch = j.choices?.[0];
+    if (ch?.finish_reason) finish = ch.finish_reason;
+    const d = ch?.delta || {};
+    if (d.reasoning_content) { ai.reasoning += d.reasoning_content; meter.tick(); }
+    if (d.content) {
+      if (!text && sep) ai.content += sep;
+      text += d.content;
+      ai.content += d.content;
+      meter.tick();
+    }
+    for (const tc of d.tool_calls || []) {
+      const k = tc.index ?? calls.length;
+      calls[k] = calls[k] || { id: '', name: '', args: '' };
+      if (tc.id) calls[k].id = tc.id;
+      if (tc.function?.name) calls[k].name += tc.function.name;
+      if (tc.function?.arguments) calls[k].args += tc.function.arguments;
+      meter.tick();
+    }
+    opt.live?.({ reasoning: !!d.reasoning_content, content: !!d.content, call: calls.filter(Boolean).at(-1) });
+    update(mi);
+  };
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     buf += dec.decode(value, { stream: true });
     const lines = buf.split('\n');
     buf = lines.pop();
-    for (const line of lines) {
-      const l = line.trim();
-      if (!l.startsWith('data:')) continue;
-      const payload = l.slice(5).trim();
-      if (payload === '[DONE]') continue;
-      let j;
-      try { j = JSON.parse(payload); } catch { continue; }
-      if (j.timings) meter.timings = j.timings;
-      const ch = j.choices?.[0];
-      if (ch?.finish_reason) finish = ch.finish_reason;
-      const d = ch?.delta || {};
-      if (d.reasoning_content) { ai.reasoning += d.reasoning_content; meter.tick(); }
-      if (d.content) {
-        if (!text && sep) ai.content += sep;
-        text += d.content;
-        ai.content += d.content;
-        meter.tick();
-      }
-      for (const tc of d.tool_calls || []) {
-        const k = tc.index ?? calls.length;
-        calls[k] = calls[k] || { id: '', name: '', args: '' };
-        if (tc.id) calls[k].id = tc.id;
-        if (tc.function?.name) calls[k].name += tc.function.name;
-        if (tc.function?.arguments) calls[k].args += tc.function.arguments;
-        meter.tick();
-      }
-      opt.live?.({ reasoning: !!d.reasoning_content, content: !!d.content, call: calls.filter(Boolean).at(-1) });
-      update(mi);
-    }
+    for (const line of lines) processLine(line);
   }
+  // 流结束时最后一行可能没有换行结尾（buf 里还剩半截事件）：别丢掉，否则工具参数会被截断
+  if (buf.trim()) processLine(buf);
   return { text, calls: calls.filter(Boolean).filter((c) => c.name), finish };
 }
 
@@ -699,7 +729,9 @@ async function streamReply(c) {
         const call = r.calls[i];
         let args = {};
         let parseErr = '';
-        try { args = call.args ? sanitizeDeep(JSON.parse(call.args)) : {}; } catch { parseErr = '参数不是合法的 JSON'; }
+        const parsed = call.args ? parseToolArgs(call.args) : {};
+        if (parsed === null) parseErr = '参数不完整（可能被截断），请分几次写，或者用 edit_file 分段修改';
+        else args = parsed;
         const step = { name: call.name, label: stepLabel(call.name, args), status: 'running', result: '' };
         ai.steps.push(step);
         updateStreamingMessage(mi);

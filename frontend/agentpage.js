@@ -347,7 +347,9 @@ async function runAgent(c) {
         const call = r.calls[i];
         let a = {};
         let bad = '';
-        try { a = call.args ? sanitizeDeep(JSON.parse(call.args)) : {}; } catch { bad = '参数不是合法的 JSON（内容太长时请分几次写，或者用 edit_file 分段修改）'; }
+        const parsed = call.args ? parseToolArgs(call.args) : {};
+        if (parsed === null) bad = '参数不完整（可能被截断），请分几次写，或者用 edit_file 分段修改';
+        else a = parsed;
         const step = { name: call.name, label: agentStepLabel(call.name, a), status: 'running', result: '' };
         ai.steps.push(step);
         ai.live = { label: `正在${step.label}…` };
