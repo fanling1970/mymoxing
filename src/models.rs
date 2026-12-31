@@ -485,6 +485,15 @@ fn preview(ctx: &Ctx, a: &Value) -> Reply {
         .as_u64()
         .unwrap_or(0);
     let port = s["port"].as_u64().unwrap_or(8686) as u16;
+    let (ngl, cpu_moe) = {
+        let info = &m["info"];
+        crate::engine::offload(
+            info["total_bytes"].as_u64().unwrap_or(0),
+            info["block_count"].as_u64().unwrap_or(0),
+            info["expert_count"].as_u64().unwrap_or(0),
+            crate::hardware::total_gpu_vram(ctx),
+        )
+    };
     let mut launch = crate::engine::launch_args(
         &s,
         path,
@@ -493,6 +502,8 @@ fn preview(ctx: &Ctx, a: &Value) -> Reply {
         level,
         m["mmproj"].as_str().filter(|_| a["vision"] != false),
         args,
+        ngl,
+        cpu_moe,
     )?;
     let mut editable = Vec::new();
     let mut tokens = launch.iter();

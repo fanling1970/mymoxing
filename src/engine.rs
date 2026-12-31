@@ -294,6 +294,28 @@ fn custom(input: &str) -> Result<(Vec<String>, Vec<String>), String> {
     }
     Ok((keep, dropped))
 }
+/// Windows 的 canonicalize 会带 \\?\ 长路径前缀：llama-server 用普通路径就够了，
+/// 和官方启动命令也保持一致，拼参数时去掉
+fn clean_path(p: &str) -> String {
+    p.strip_prefix("\\\\?\\").unwrap_or(p).to_string()
+}
+/// 显存卸载（和官方命令一致）：MoE 模型 -ngl 999 全上显卡、放不下的专家层用
+/// --n-cpu-moe 挪到 CPU；稠密模型只有显存放得下才 -ngl 999，否则维持默认（CPU）避免分配失败
+pub(crate) fn offload(size: u64, blocks: u64, experts: u64, vram: u64) -> (Option<u64>, Option<u64>) {
+    if vram == 0 || size == 0 || blocks == 0 {
+        return (None, None);
+    }
+    if size <= vram {
+        return (Some(999), None);
+    }
+    if experts > 0 {
+        let k = ((size - vram) * blocks / size).clamp(1, blocks);
+        (Some(999), Some(k))
+    } else {
+        (None, None)
+    }
+}
+#[allow(clippy::too_many_arguments)]
 pub fn launch_args(
     cfg: &Value,
     path: &str,
@@ -302,6 +324,8 @@ pub fn launch_args(
     level: u64,
     mmproj: Option<&str>,
     custom_args: &str,
+    ngl: Option<u64>,
+    cpu_moe: Option<u64>,
 ) -> Result<Vec<String>, String> {
     let (extra, _) = custom(custom_args)?;
     let has = |names: &[&str]| {
@@ -314,14 +338,28 @@ pub fn launch_args(
     } else {
         "127.0.0.1"
     };
+    let model_path = clean_path(path);
     let mut args = vec![
         "-m".into(),
-        path.into(),
+        model_path.clone(),
         "--host".into(),
         host.into(),
         "--port".into(),
         port.to_string(),
     ];
+    // 显存卸载（和官方命令一致）：-ngl 999 + 必要时 --n-cpu-moe
+    if cfg["engine_cpu"] != true {
+        if let Some(n) = ngl {
+            if !has(&["-ngl", "--gpu-layers", "--n-gpu-layers"]) {
+                args.extend(["-ngl".into(), n.to_string()]);
+            }
+        }
+        if let Some(k) = cpu_moe {
+            if !has(&["--n-cpu-moe"]) {
+                args.extend(["--n-cpu-moe".into(), k.to_string()]);
+            }
+        }
+    }
     if !has(&["-c", "--ctx-size"]) {
         args.extend(["-c".into(), ctx_size.to_string()]);
     }
@@ -357,7 +395,7 @@ pub fn launch_args(
     let no_mmap = match cfg["load_mode"].as_str().unwrap_or("auto") {
         "never" => true,
         "always" => false,
-        _ => std::fs::metadata(path)
+        _ => std::fs::metadata(&model_path)
             .map(|m| m.len() <= 16 * 1024 * 1024 * 1024)
             .unwrap_or(false),
     };
@@ -381,9 +419,12 @@ pub fn launch_args(
     }
     if level >= 5 {
         args.extend(["-b".into(), "128".into(), "-ub".into(), "64".into()]);
+    } else if !has(&["-b", "--batch-size", "-ub", "--ubatch-size"]) {
+        // 和官方一致：批大小 2048
+        args.extend(["-b".into(), "2048".into(), "-ub".into(), "2048".into()]);
     }
     if let Some(p) = mmproj.filter(|p| !p.is_empty() && level < 4) {
-        args.extend(["--mmproj".into(), p.into()]);
+        args.extend(["--mmproj".into(), clean_path(p)]);
     }
     args.extend(extra);
     Ok(args)
@@ -418,6 +459,15 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
     let mm = model["mmproj"]
         .as_str()
         .filter(|p| !p.is_empty() && level < 4 && a["vision"] != false);
+    let (ngl, cpu_moe) = {
+        let info = &model["info"];
+        offload(
+            info["total_bytes"].as_u64().unwrap_or(0),
+            info["block_count"].as_u64().unwrap_or(0),
+            info["expert_count"].as_u64().unwrap_or(0),
+            crate::hardware::total_gpu_vram(ctx),
+        )
+    };
     let args = launch_args(
         &cfg,
         path,
@@ -426,6 +476,8 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         level,
         mm,
         saved[path].as_str().unwrap_or(""),
+        ngl,
+        cpu_moe,
     )?;
     crate::media::stop();
     if level >= 3 {
@@ -599,6 +651,8 @@ mod tests {
             4,
             Some("vision file"),
             "--host=0.0.0.0 -m injected --mmproj bad --ctx-size 512",
+            None,
+            None,
         )
         .unwrap();
         assert!(!args

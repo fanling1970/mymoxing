@@ -279,6 +279,18 @@ pub fn capacity_gpu(ctx: &Ctx) -> u64 {
         free
     }
 }
+/// 独立显卡的显存总量（不含核显共享内存）：启动参数算 -ngl / --n-cpu-moe 用。
+/// 不用「空闲显存」——Windows 上已用量的测量在 AMD 卡上不可靠
+pub fn total_gpu_vram(ctx: &Ctx) -> u64 {
+    configured(ctx)
+        .map(|gpus| {
+            gpus.iter()
+                .filter(|g| g["shared"] != true)
+                .map(|g| g["vram_bytes"].as_u64().unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0)
+}
 pub fn gpu_memory_is_shared(ctx: &Ctx) -> bool {
     configured(ctx)
         .ok()
