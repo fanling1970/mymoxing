@@ -58,7 +58,36 @@ listen('api-stream', (e) => API_STREAMS.get(e.payload.id)?.(e.payload));
 const STD_PARAMS = ['temperature', 'top_p', 'max_tokens', 'presence_penalty', 'frequency_penalty', 'seed', 'stop'];
 
 /** 发起一次对话请求，返回和 fetch 一样的对象（ok / status / text() / body.getReader()） */
+// 半个 emoji 被截断后是 UTF-16 孤立代理：JSON.stringify 会把它写成 \udXXX，
+// serde_json、nlohmann 等严格解析器直接报「unexpected end of hex escape」，
+// 整个任务/会话就废了。发请求前统一把孤立代理换成替换字符。
+function fixSurrogates(s) {
+  if (!/[\uD800-\uDFFF]/.test(s)) return s;
+  const parts = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      const n = s.charCodeAt(i + 1);
+      if (n >= 0xDC00 && n <= 0xDFFF) { parts.push(s[i], s[i + 1]); i++; }
+      else parts.push('\uFFFD');
+    } else if (c >= 0xDC00 && c <= 0xDFFF) parts.push('\uFFFD');
+    else parts.push(s[i]);
+  }
+  return parts.join('');
+}
+function sanitizeDeep(v) {
+  if (typeof v === 'string') return fixSurrogates(v);
+  if (Array.isArray(v)) return v.map(sanitizeDeep);
+  if (v && typeof v === 'object') {
+    const o = {};
+    for (const k of Object.keys(v)) o[k] = sanitizeDeep(v[k]);
+    return o;
+  }
+  return v;
+}
+
 async function llmFetch(body, signal) {
+  body = { ...body, messages: sanitizeDeep(body.messages) };
   if (!usingApi()) {
     const local = localServer();
     if (!local.base) return relayFail('还没有启动模型，先在「运行」页启动一个');

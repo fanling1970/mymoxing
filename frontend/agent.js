@@ -699,7 +699,7 @@ async function streamReply(c) {
         const call = r.calls[i];
         let args = {};
         let parseErr = '';
-        try { args = call.args ? JSON.parse(call.args) : {}; } catch { parseErr = '参数不是合法的 JSON'; }
+        try { args = call.args ? sanitizeDeep(JSON.parse(call.args)) : {}; } catch { parseErr = '参数不是合法的 JSON'; }
         const step = { name: call.name, label: stepLabel(call.name, args), status: 'running', result: '' };
         ai.steps.push(step);
         updateStreamingMessage(mi);
