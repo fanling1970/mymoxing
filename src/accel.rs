@@ -724,9 +724,13 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         .map(str::to_string)
         .unwrap_or_else(|| data.display().to_string());
     args.extend(["--data-dir".into(), dir]);
-    // 上下文长度：官方运行页给 32K / 64K / 128K / 256K，直接交给 --context（CLI 收 32k 或 token 数）
+    // 上下文长度：官方运行页给 8K–512K，直接交给 --context（CLI 收 32k 或 token 数）
     if let Some(n) = a["ctx"].as_u64().filter(|n| *n > 0) {
         args.extend(["--context".into(), n.to_string()]);
+    }
+    // KV 缓存格式：不传就走引擎为该模型选的默认值
+    if let Some(v) = a["kv"].as_str().filter(|s| !s.is_empty()) {
+        args.extend(["--kv".into(), v.into()]);
     }
     // 思考模式（官方五档）：关 = 先不想；默认 = 交给引擎；低 / 中 / 高 = 引擎的三档 effort。
     // 「中」用引擎的 high，「高」用 xhigh —— CLI 的 --effort 只有 off/low/high/xhigh 四档
@@ -737,14 +741,33 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         "high" => args.extend(["--effort".into(), "xhigh".into()]),
         _ => (),
     }
-    // 看图：模型文件夹里有看图组件（mmproj / Vision 包）才传；不传就走引擎默认
+    // 看图：模型文件夹里有看图组件（mmproj / Vision 包）才传；不传就走引擎默认。
+    // gpu / cpu 是官方的手动指定档（大显存用显卡跑看图，小显存用 CPU）
     if let Ok(mut flag) = STRATA_VISION.lock() {
         *flag = None;
     }
-    if let Some(v) = a["vision"].as_str().filter(|v| matches!(*v, "on" | "off")) {
+    if let Some(v) = a["vision"].as_str().filter(|v| matches!(*v, "on" | "off" | "gpu" | "cpu")) {
         args.extend(["--vision".into(), v.into()]);
         if let Ok(mut flag) = STRATA_VISION.lock() {
-            *flag = Some(v == "on");
+            *flag = Some(matches!(v, "on" | "gpu" | "cpu"));
+        }
+    }
+    // 同时处理几个请求：不传就走官方的「按显存自动」
+    if let Some(n) = a["parallel"].as_u64().filter(|n| *n > 0) {
+        args.extend(["--parallel".into(), n.to_string()]);
+    }
+    // MTP 草稿层：不传走引擎默认（开）
+    if let Some(v) = a["mtp"].as_str().filter(|v| matches!(*v, "on" | "off")) {
+        args.extend(["--mtp".into(), v.into()]);
+    }
+    // 多张显卡时用哪几张（逗号分隔的卡号）
+    if let Some(g) = a["gpu"].as_str().filter(|s| !s.is_empty()) {
+        args.extend(["--gpu".into(), g.into()]);
+    }
+    // 自定义引擎参数：每行一个 KEY=VALUE，原样交给 --set（键名不对 CLI 会警告但不拒绝）
+    if let Some(list) = a["set"].as_array() {
+        for s in list.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(["--set".into(), s.to_string()]);
         }
     }
     // 同一个端口只能有一个实例：--restart 会先停掉正在服务的那个再按这些选择启动
@@ -758,10 +781,13 @@ fn strata_run(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         .ok()
         .is_some_and(|s| s["lan_access"] == true);
     args.extend(["--access".into(), if lan { "lan".into() } else { "local".into() }]);
-    args.extend([
-        "--tune".into(),
-        if a["tune"] == true { "quick".into() } else { "skip".into() },
-    ]);
+    // 调优：官方三档 跳过 / 快速（约 20 分钟）/ 彻底（最多 2 小时）；兼容旧的布尔值（true = quick）
+    let tune = a["tune"]
+        .as_str()
+        .filter(|s| matches!(*s, "skip" | "quick" | "thorough"))
+        .map(str::to_string)
+        .unwrap_or_else(|| if a["tune"] == true { "quick".to_string() } else { "skip".to_string() });
+    args.extend(["--tune".into(), tune]);
     args.extend(["--no-tui".into(), "--yes".into(), "--restart".into(), "--output".into(), "json".into()]);
     emit(app, "strata", format!("strata {}", shell_words::join(&args)));
     forget_strata_status();
@@ -1488,7 +1514,7 @@ fn download(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
 }
 
 pub(crate) fn cancel_job(id: &str) -> Reply {
-    let mut jobs = JOBS.lock().map_err(|e| e.to_string())?;
+    let jobs = JOBS.lock().map_err(|e| e.to_string())?;
     if let Some(flag) = jobs.get(id) {
         flag.store(true, Ordering::Relaxed);
         return Ok(Value::Null);
