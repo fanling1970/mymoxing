@@ -52,7 +52,8 @@ const S = {
   modelsTab: 'rec',
   filter: 'fit',
   search: { q: '', hits: null, loading: false, repo: null, quants: null, qLoading: false },
-  run: { path: null, ctx: 0, plan: null, starting: false, error: '', lastTps: null, stats: null },
+  run: { path: null, engine: null, ctx: 0, plan: null, starting: false, error: '', lastTps: null, stats: null, logsOpen: null },
+  strataFiles: undefined, // 用户自己的 .strata 模型文件（模型目录里扫出来的）
   logs: [],
   thinkLevel: store.get('thinkLevel', 'default'), // 关 / 默认 / 低 / 中 / 高（和官方五档一致）
   thinking: store.get('thinkLevel', 'default') !== 'off',
@@ -67,7 +68,6 @@ const S = {
   autoRecovering: false,
   justImported: null,
   localError: '',
-  accelTab: 'strata', // 加速引擎当前标签
   accelTune: store.get('accelTune', false), // 启动前先调优
   accelModels: undefined, // Strata 专用模型清单（Hugging Face 实际文件）
   accelPack: null, // 选中的专用模型
@@ -696,131 +696,239 @@ function strataCtxTokens() {
   const key = strataSetting('strata_ctx', '32k');
   return (STRATA_CTX.find((x) => x[0] === key) || STRATA_CTX[0])[2];
 }
-// 左栏：Strata 专用模型的说明卡（提示显卡 / Strata 状态 / 版本 / 文件位置，和官方一致）
-function strataPackCard(pack, live, runningPack) {
+
+// ------------------------------------------------------------------ 运行页：引擎选择与三个引擎视图
+// 顶部引擎卡（和官方一致）：默认（llama.cpp）/ Strata / Magnitude。
+// Basalt 只支持 RTX 50 系显卡和它自己格式的模型，本机是 AMD 显卡，不提供。
+const ENGINES = [
+  ['llama', '默认（llama.cpp）', '大多数模型都能跑，不确定就用它'],
+  ['strata', 'Strata', '专跑大 MoE 模型，显存小也能跑'],
+  ['magnitude', 'Magnitude', '模型比显存大很多时可能更快'],
+];
+const THINK_LEVELS = [['off', '关'], ['default', '默认'], ['low', '低'], ['mid', '中'], ['high', '高']];
+function enginePickHtml() {
+  const cur = S.run.engine || 'llama';
+  return `<div class="engine-grid" role="radiogroup" aria-label="推理引擎">${ENGINES.map(
+    ([id, name, desc]) => `<button type="button" role="radio" aria-checked="${cur === id}" class="engine-card ${cur === id ? 'on' : ''}" data-act="enginePick" data-e="${id}"><b>${esc(name)}</b><span>${esc(desc)}</span></button>`,
+  ).join('')}</div>`;
+}
+// 「准备运行」下拉框的选项：Strata 引擎列专用包 + 用户自己的 .strata 文件；另两个引擎列本机 GGUF
+function runModelOptions(engine) {
+  if (engine === 'strata') {
+    const packs = (S.accelModels || []).map(
+      (x) => `<option value="strata|${esc(x.id)}" ${S.run.path === `strata|${x.id}` ? 'selected' : ''}>${esc(x.title)}${x.installed ? ' · 已下载' : ` · 下载约 ${fmtGB(x.bytes)}`}</option>`,
+    );
+    const files = (S.strataFiles || []).map(
+      (f) => `<option value="${esc(f.path)}" ${S.run.path === f.path ? 'selected' : ''}>${esc(f.name)}${f.bytes ? ` · ${fmtGB(f.bytes)}` : ''}</option>`,
+    );
+    return packs.concat(files).join('');
+  }
+  return (S.local || [])
+    .filter((x) => !x.info?.is_diffusion)
+    .map((x) => `<option value="${esc(x.path)}" ${x.path === S.run.path ? 'selected' : ''}>${esc(x.name)} · ${esc(x.info.file_type)} · ${fmtGB(x.info.total_bytes)}</option>`)
+    .join('');
+}
+// 当前选中的 Strata 模型（专用包或自己的 .strata 文件）：左栏说明卡和运行按钮都按它来
+function strataSelInfo() {
+  const p = String(S.run.path || '');
+  if (p.startsWith('strata|')) {
+    const pack = (S.accelModels || []).find((x) => x.id === p.slice(7));
+    if (pack) return { isPack: true, pack, title: pack.title, bytes: pack.bytes || 0, dir: pack.dir || pack.target || '', family: pack.family, model: pack.model, vision: !!pack.vision, installed: !!pack.installed };
+  }
+  if (/\.strata$/i.test(p)) {
+    const f = (S.strataFiles || []).find((x) => x.path === p);
+    return { isPack: false, file: f, title: f?.name || p.split(/[\\/]/).pop().replace(/\.strata$/i, ''), bytes: f?.bytes || 0, dir: p, family: null, model: null, vision: false, installed: true };
+  }
+  return null;
+}
+function isStrataPath(p) {
+  const s = String(p || '');
+  return s.startsWith('strata|') || /\.strata$/i.test(s);
+}
+// 运行日志（llama.cpp 视图左栏底部，和官方一致）
+function logsHtml(r) {
+  return `<details class="card" data-open="logsOpen" ${r.logsOpen ?? r.error ? 'open' : ''} style="padding:14px 16px">
+    <summary>运行日志${S.logs.length ? ` · 最近 ${Math.min(S.logs.length, 200)} 行` : ' · 最近 0 行'}</summary>
+    <div class="logs" id="logs" style="margin-top:10px">${S.logs.slice(-200).map(logLine).join('\n')}</div>
+  </details>`;
+}
+// Strata 视图：左栏 = 模型说明卡 + Strata 状态 + 添加 Strata 模型；右栏 = 运行设置
+function runStrataHtml(info, live, runningPack) {
   const st = S.accel?.strata;
   const pending = S.accel === undefined || S.accel === null;
-  const state = !st?.installed
-    ? '未安装'
-    : runningPack
-      ? live?.ready
-        ? '运行中 · 已就绪'
-        : '正在启动…'
-      : '已安装，未运行';
-  return `<div class="stack" style="gap:12px">
-    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center"><h2 style="font-size:18px;margin:0">${esc(pack.title)}</h2><span class="tag blue">Strata 专用</span>${pack.vision ? '<span class="tag blue">看图</span>' : ''}</div>
-    <div style="font-size:13px;color:var(--text-2);line-height:1.75">这是 Strata 官方为它优化过的模型${pack.bytes ? `（${fmtGB(pack.bytes)}）` : ''}。只能用 Strata 引擎运行，所以这里没有默认引擎的显卡分层和启动参数；Strata 会自己决定哪些专家放显卡、哪些放内存和硬盘。</div>
-    <div class="between"><span class="muted">提示显卡</span><b>显卡 ${esc(String(pack.vram || 12))} GB 起</b></div>
-    <div class="between"><span class="muted">Strata 状态</span><b>${state}</b></div>
-    <div class="accel-ver"><span class="muted">${accelVer(st, pending)}</span>${accelBtn(st, 'strata')}</div>
-    <div style="font-size:12.5px;color:var(--text-2);line-height:1.75">关闭 mymoxing 时 Strata 会自动停止、释放显存。下次打开软件在这里点「用 Strata 运行这个模型」就行（一两分钟，不用重新下载）。想换其他模型，在上面的下拉框里切换。</div>
-    <div class="muted" style="font-size:12.5px">文件位置：<span class="mono">${esc(pack.dir)}</span></div>
-  </div>`;
-}
-// 右栏：Strata 的运行设置（上下文长度 / 思考模式 / 看图 / API 调用 / 调优 / 运行）
-function strataSideHtml(pack, live, runningPack) {
-  const st = S.accel?.strata;
+  const busy = !!S.accelRun;
+  const state = !st?.installed ? '未安装' : runningPack ? (live?.ready ? '运行中 · 已就绪' : '正在启动…') : '已安装，未运行';
+  const groups = [...new Set((S.accelModels || []).map((x) => x.group).filter(Boolean))];
+  const addr = live?.base || `http://127.0.0.1:${st?.port || STRATA_PORT_FALLBACK}/v1`;
   const ctxKey = strataSetting('strata_ctx', '32k');
   const think = strataSetting('strata_think', 'default');
-  const visionOn = strataSetting('strata_vision', 'on') !== 'off';
-  const vision = !!pack?.vision;
-  const busy = !!S.accelRun;
-  const addr = live?.base || `http://127.0.0.1:${st?.port || STRATA_PORT_FALLBACK}/v1`;
   const ctxBtn = ([v, label]) => `<button type="button" role="radio" aria-checked="${ctxKey === v}" class="${ctxKey === v ? 'on' : ''}" data-act="strataCtx" data-v="${v}">${label}</button>`;
   const thinkBtn = ([v, label]) => `<button type="button" role="radio" aria-checked="${think === v}" class="${think === v ? 'on' : ''}" data-act="strataThink" data-v="${v}">${label}</button>`;
-  return `<section class="card side-card stack" style="gap:20px" aria-label="运行设置">
+  const ownFile = /(\.strata|\.gguf)$/i.test(String(S.run.path || '')) && !String(S.run.path || '').startsWith('strata|');
+  const left = info
+    ? `<section class="card stack" style="gap:16px" aria-label="模型说明">
+        <div class="stack" style="gap:8px">
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center"><h2 style="font-size:18px;margin:0">${esc(info.title)}</h2><span class="tag clay">${info.isPack ? 'Strata 专用' : '自己的模型'}</span>${info.vision ? '<span class="tag blue">看图</span>' : ''}</div>
+          <div style="font-size:13px;color:var(--text-2);line-height:1.75">${info.isPack ? `Strata 官方为它优化过的模型${info.bytes ? `（${fmtGB(info.bytes)}）` : ''}，用 Strata 引擎运行。文件留在原处，不复制也不修改；第一次运行要先准备几分钟，缺看图组件等小文件时会自动下载。` : `你自己的模型文件${info.bytes ? `（${fmtGB(info.bytes)}）` : ''}，用 Strata 引擎运行。文件留在原处，不复制也不修改；第一次运行要先准备几分钟，缺看图组件等小文件时会自动下载。`}</div>
+          ${info.dir ? `<div class="muted mono" style="font-size:12px;word-break:break-all">${esc(info.dir)}</div>` : ''}
+        </div>
+        <div class="layer" style="background:var(--sunk);border-color:var(--line)">
+          <div class="muted" style="font-size:12px">Strata 状态</div>
+          <b style="font-size:15px">${state}</b>
+          <div class="accel-ver" style="margin-top:4px"><span class="muted">${accelVer(st, pending)}</span>${accelBtn(st, 'strata')}</div>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-2);line-height:1.75">关闭 mymoxing 时 Strata 会自动停止、释放显存；下次打开软件在这里点「用 Strata 运行」就行（一两分钟，不用重新下载）。想换别的引擎，在上面切换。</div>
+      </section>
+      <section class="card stack" style="gap:14px" aria-label="添加 Strata 模型">
+        <div class="stack" style="gap:6px"><h2 style="font-size:16px">添加 Strata 模型</h2>
+          ${groups.length ? `<div style="font-size:12.5px;color:var(--text-2);line-height:1.7">支持这些家族，以及它们的微调版和越狱版：${groups.map(esc).join('、')}。</div>` : ''}</div>
+        <div class="accel-sub"><b>下载 Strata 专用模型</b>
+          <div class="muted">Strata 官方为它优化过的模型。选好下载全部需要的文件并运行，可断点续传。</div>
+          ${accelPacksHtml()}
+        </div>
+        <div class="accel-sub"><b>用自己的模型文件</b>
+          <div class="muted">选硬盘上的 .gguf 或 .strata 文件，不用重新下载。支持的家族的微调版、越狱版、别人做的量化都可以，文件留在原处。缺看图组件等小文件时会自动下载。</div>
+          ${ownFile ? `<div class="row" style="gap:8px;align-items:center"><span class="input mono" style="flex:1;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(info.title)}</span><span class="tag clay">已选中</span></div>` : ''}
+          <button class="btn block" data-act="pickStrataFile">选择模型文件...</button>
+        </div>
+      </section>`
+    : `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">还没有可选的 Strata 模型</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">在右边的「下载 Strata 专用模型」里选一个下载并运行，或者点「选择模型文件...」用你硬盘上已有的 .strata / .gguf。</div></section>`;
+  const runArgs = info?.isPack ? `data-family="${esc(info.family)}" data-model="${esc(info.model)}"` : `data-path="${esc(String(S.run.path || ''))}"`;
+  const right = `<section class="card side-card stack" style="gap:20px" aria-label="运行设置">
     <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度</div>
       <div class="radios" role="radiogroup" aria-label="上下文长度" style="grid-template-columns:repeat(4,minmax(0,1fr))">${STRATA_CTX.map(ctxBtn).join('')}</div>
-      <div class="muted" style="font-size:12px">默认 32K，越长越占显存。改了要重新启动模型才生效。</div></div>
-    <div class="stack" style="gap:10px"><div><div class="t" style="font-size:13.5px">思考模式</div><div class="s" style="font-size:12px;color:var(--text-3)">先想再答，会更慢更准（支持的模型才有效）</div></div>
+      <div class="muted" style="font-size:12px">默认 32K，越长越占显存；改了要重新启动才生效。</div></div>
+    <div class="stack" style="gap:10px"><div><div class="t" style="font-size:13.5px">思考模式</div><div class="s" style="font-size:12px;color:var(--text-3)">先想再答，更准但更慢</div></div>
       <div class="radios" role="radiogroup" aria-label="思考模式">${STRATA_THINK.map(thinkBtn).join('')}</div></div>
-    <div class="opt"><div><div class="t">看图功能</div><div class="s">${vision ? '可以发图片、截图给它，但要多占 1-2 GB 显存' : '模型文件夹里没有看图组件，只能文字对话'}</div></div>
-      <button class="switch ${vision && visionOn ? 'on' : ''}" role="switch" aria-checked="${vision && visionOn}" aria-label="看图功能" data-act="strataVision" ${vision || busy ? '' : 'disabled'}></button></div>
     <div class="stack" style="gap:8px">
-      <div class="opt"><div><div class="t">开启 API 调用</div><div class="s">让手机、其他电脑和其他软件通过局域网访问 Strata 的 API</div></div>
+      <div class="opt"><div><div class="t">开启 API 调用</div><div class="s">让手机、其他电脑和其他软件通过局域网调用 Strata 的 API（端口 ${st?.port || STRATA_PORT_FALLBACK}，OpenAI 兼容）。改了要重新启动 Strata 才生效</div></div>
         <button class="switch ${S.settings?.lan_access ? 'on' : ''}" role="switch" aria-checked="${!!S.settings?.lan_access}" aria-label="开启 API 调用" data-act="toggleLan"></button></div>
+      <div class="muted" style="font-size:12px">API 地址（OpenAI 兼容，Key 随便填）</div>
       <div class="row" style="gap:8px;align-items:center"><code class="mono" style="font-size:12px;background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:7px 10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(addr)}</code><button class="btn sm" data-act="copyAccelApi">复制</button></div>
-      <div class="muted" style="font-size:12px">${runningPack ? 'OpenAI 兼容接口，对话页已经接上这个地址。' : '用 Strata 运行这个模型后才能调用。'}</div>
+      <div class="muted" style="font-size:12px">用 Strata 运行模型后才能调用</div>
     </div>
-    <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最优的设置，可能再快一些。每个模型第一次要多等一会儿，调好的结果会记住，以后启动不用再等）</span></label>
+    <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最快的设置，可能再快一些。每个模型第一次要多等约 20 分钟，调好的结果会记住，以后启动不用再等）</span></label>
     ${runningPack
       ? `<button class="btn lg block" data-act="accelStop" data-engine="strata">停止模型</button>${live?.ready ? '<button class="btn primary lg block" data-act="go" data-page="chat">开始对话</button>' : ''}`
-      : `<button class="btn primary lg block" data-act="accelRun" data-engine="strata" data-family="${esc(pack.family)}" data-model="${esc(pack.model)}" ${busy || !st?.installed ? 'disabled' : ''}>${busy ? '正在启动…' : '用 Strata 运行这个模型'}</button>`}
+      : `<button class="btn primary lg block" data-act="accelRun" data-engine="strata" ${runArgs} ${busy || !st?.installed || !info || !info.installed ? 'disabled' : ''}>${busy ? '正在启动…' : info && !info.installed ? '先在下面下载这个模型' : '用 Strata 运行'}</button>`}
+  </section>`;
+  return `<div class="split"><div class="stack" style="gap:14px">${left}</div>${right}</div>`;
+}
+// Magnitude 视图：一张引擎说明卡 + 运行按钮（和官方一致）
+function runMagnitudeHtml() {
+  const mg = S.accel?.magnitude;
+  const pending = S.accel === undefined || S.accel === null;
+  const busy = !!S.accelRun;
+  return `<section class="card stack" style="gap:12px" aria-label="Magnitude 引擎">
+    <div class="accel-title"><b>Magnitude 引擎</b><span class="tag">开源</span></div>
+    <p style="margin:0;font-size:12.5px;color:var(--text-2);line-height:1.75">模型比显存大很多时（例如 100 GB 的 MoE 模型配 24 GB 显卡）可能比默认引擎快很多：它会先在你的显卡上调优，并提前把放不下的专家从内存 / 硬盘读进来。只支持 Qwen 3.5→4、Gemma 4、DeepSeek 等家族；N 卡要 RTX 30 系列及以上。模型文件原地使用，不用重新下载；第一次运行要先调优，等一两分钟。</p>
+    <div class="accel-ver"><span class="muted">${accelVer(mg, pending)}</span>${accelBtn(mg, 'magnitude')}</div>
+    ${accelRunning(mg, 'magnitude')}
+    <button class="btn primary lg block" data-act="accelRun" data-engine="magnitude" ${busy || !S.run.path || !mg?.installed ? 'disabled' : ''}>${S.accelRun?.engine === 'magnitude' ? '正在启动…' : '用 Magnitude 运行这个模型'}</button>
   </section>`;
 }
-function accelHtml() {
-  const tab = S.accelTab === 'magnitude' ? 'magnitude' : 'strata';
-  const pending = S.accel === undefined || S.accel === null;
-  const st = S.accel?.strata;
-  const mg = S.accel?.magnitude;
-  const busy = S.accelRun ? 'disabled' : '';
-  // 运行页选中的是 Strata 专用模型时，这个按钮按家族 + 型号启动它
-  const pack = selectedStrataPack();
-  const runArgs = pack
-    ? `data-family="${esc(pack.family)}" data-model="${esc(pack.model)}"`
-    : '';
-  const cards = {
-    strata: `<div class="accel-card">
-      <div class="accel-title"><b>Strata 引擎</b><span class="tag">开源</span></div>
-      <p>专门跑大 MoE 模型：常用的专家放显卡，其余放内存和硬盘，显存小也能跑大模型，常比默认引擎快。只支持它自己列表里的模型；显卡要 NVIDIA、AMD 或部分 Intel 显卡（macOS 走 Metal）。模型文件原地使用；第一次运行会自动下载适合你显卡的推理核心（几百 MB 到 1 GB）。服务起在 <code class="mono">http://127.0.0.1:${st?.port || STRATA_PORT_FALLBACK}/v1</code>（OpenAI 兼容），跑起来以后对话页直接用它。</p>
-      <div class="accel-ver"><span class="muted">${accelVer(st, pending)}</span>${accelBtn(st, 'strata')}</div>
-      ${accelRunning(st, 'strata')}
-      <label class="accel-opt"><input type="checkbox" data-change="accelTune" ${S.accelTune ? 'checked' : ''}><span>启动前先调优（在你的显卡上找最快的设置，可能再快一些。每个模型第一次要多等一会儿，调好的结果会记住，以后启动不用再等）</span></label>
-      <button class="btn block" data-act="accelRun" data-engine="strata" ${runArgs} ${busy || !S.run.path || !st?.installed ? 'disabled' : ''}>${S.accelRun?.engine === 'strata' ? '正在启动…' : '用 Strata 运行这个模型'}</button>
-      <div class="accel-sub"><b>下载 Strata 专用模型</b>
-        <div class="muted">从 Hugging Face 官方仓库读到的实际文件清单（含大小），下载到本机的 Strata 模型目录，走模型下载同一个下载器（支持镜像和断点续传）。</div>
-        ${accelPacksHtml()}
-      </div>
-    </div>`,
-    magnitude: `<div class="accel-card">
-      <div class="accel-title"><b>Magnitude 引擎</b><span class="tag">开源</span></div>
-      <p>把模型分摊到显卡、内存和硬盘；服务起在 <code class="mono">http://127.0.0.1:${mg?.port || 10100}/inference/v1</code>（OpenAI 兼容）。模型文件原地扫描，不复制不重下；第一次运行要先评估几分钟。</p>
-      <div class="accel-ver"><span class="muted">${accelVer(mg, pending)}</span>${accelBtn(mg, 'magnitude')}</div>
-      ${accelRunning(mg, 'magnitude')}
-      <button class="btn block" data-act="accelRun" data-engine="magnitude" ${busy || !S.run.path || !mg?.installed ? 'disabled' : ''}>${S.accelRun?.engine === 'magnitude' ? '正在启动…' : '用 Magnitude 运行这个模型'}</button>
-      <div class="muted" style="font-size:12px">选中的模型所在文件夹会加进 Magnitude 的扫描目录，然后用 <code class="mono">magnitude models load</code> 加载。桌面版也在跑时，它会优先接管 ${mg?.port || 10100} 端口。</div>
-    </div>`,
-  };
-  return `<section class="card accel"><details data-open="accelOpen" ${S.run.accelOpen !== false ? 'open' : ''}><summary>加速引擎</summary>
-    <p class="accel-intro">模型比显存大很多时（大 MoE 模型），可以换用专门的加速引擎，常比默认引擎快。它们只支持部分模型，都是开源项目；用不了时继续用上面的「启动模型」就好。</p>
-    <div class="seg-tabs accel-tabs" role="tablist">
-      <button role="tab" aria-selected="${tab === 'strata'}" class="${tab === 'strata' ? 'on' : ''}" data-act="accelTab" data-t="strata">Strata</button>
-      <button role="tab" aria-selected="${tab === 'magnitude'}" class="${tab === 'magnitude' ? 'on' : ''}" data-act="accelTab" data-t="magnitude">Magnitude</button>
-    </div>
-    ${cards[tab]}
-  </details></section>`;
-}
-
-function pageRun() {
-  const r = S.run;
-  const sv = S.server;
-  const locals = S.local || [];
-  const packs = (S.accelModels || []).filter((x) => x.installed);
-  if (!r.path && sv.running) r.path = sv.model_path;
-  if (!r.path && locals.length) r.path = locals[0].path;
-  if (!r.path && packs.length) r.path = `strata|${packs[0].id}`;
-  // 设置里换了模型目录、或模型被删掉：选中的路径不在当前列表里就回到第一个，
-  // 免得还按旧目录里的文件算规划
-  if (r.path && S.accelModels && !locals.some((x) => x.path === r.path) && !(S.accelModels || []).some((x) => `strata|${x.id}` === r.path)) {
-    r.path = locals[0]?.path || (packs[0] ? `strata|${packs[0].id}` : null);
-    r.plan = null;
-    // 换成新模型后重算一次规划（下一次渲染时 r.path 已经在列表里，不会再进来）
-    if (!S.planQueued) {
-      S.planQueued = true;
-      Promise.resolve().then(() => {
-        S.planQueued = false;
-        if (S.page === 'run') refreshPlan();
-      });
-    }
-  }
-  const pack = selectedStrataPack();
-  const p = pack ? null : r.plan?.plan;
-  const m = pack ? null : r.plan?.model;
+// llama.cpp（默认）视图：左栏 = 分层规划 + 看图 + LoRA + 加载方式 + 启动参数 + 日志；右栏 = 运行设置
+function runLlamaView(r, sv, p, m) {
   const g = primaryGpu();
   const h = S.overview?.hardware;
   const runningThis = sv.running && sv.model_path === r.path;
-  // 选中的是 Strata 专用模型时，运行状态由加速引擎自己报（不占 llama-server 的）
-  const strataLive = pack ? S.accel?.strata?.running : null;
+  const maxCtx = m?.info?.ctx_max;
+  const parallel = Math.min(4, Math.max(1, +(S.settings?.parallel || 1)));
+  const loadMode = S.settings?.load_mode || 'auto';
+  const visionOn = store.get(`vision:${r.path}`, true);
+  const hasVision = !!m?.mmproj;
+  const ctxs = [[0, '自动'], [8192, '8K'], [16384, '16K'], [32768, '32K'], [65536, '64K'], [131072, '128K'], [262144, '256K'], [524288, '512K'], [1048576, '1M']]
+    .map(([v, l]) => `<button role="radio" aria-checked="${r.ctx === v}" class="${r.ctx === v ? 'on' : ''}" data-act="ctx" data-v="${v}">${l}</button>`)
+    .join('');
+  const thinkBtn = ([v, l]) => `<button type="button" role="radio" aria-checked="${S.thinkLevel === v}" class="${S.thinkLevel === v ? 'on' : ''}" data-act="thinkLevel" data-v="${v}">${l}</button>`;
+  const layer = (cls, title, used, cap, note) => `<div class="layer ${cls}">
+      <div class="between"><span>${title}</span><span class="mono" style="font-size:13px">${cap ? `${fmtGB(used)} / ${fmtGB(cap)}` : fmtGB(used)}</span></div>
+      <div class="bar"><i class="c-${cls}" style="width:${cap ? Math.min(100, (used / cap) * 100).toFixed(0) : used > 0 ? 8 : 0}%"></i></div>
+      <div class="note">${esc(note)}</div></div>`;
+  const mdisk = m ? diskOfPath(m.path) : null;
+  const loadSecs = m ? Math.round(m.info.total_bytes / GB / (mdisk && !mdisk.is_ssd ? 0.15 : 1.5) + 5) : 0;
+  const left = p
+    ? `<section class="card stack" style="gap:16px" aria-label="自动分层规划">
+        <div class="stack" style="gap:6px"><h2 style="font-size:18px">自动分层规划</h2><div style="font-size:13px;color:var(--text-2);line-height:1.7">${esc(p.summary)}</div></div>
+        ${layer('gpu', `显卡 · ${esc(g ? g.name : '无独立显卡')}`, p.gpu_bytes + (p.gpu_bytes > 0 ? p.kv_bytes : 0), g ? g.vram_bytes : 0, p.gpu_note)}
+        ${layer('ram', `内存 · ${esc(h?.memory.kind || '')}`, p.ram_bytes, h ? h.memory.total_bytes : 0, p.ram_note)}
+        ${layer('disk', '硬盘 · 按需读取', p.disk_bytes, 0, p.disk_note)}
+        <div class="stack" style="gap:8px"><div class="t" style="font-size:14px">看图功能</div>
+          <div class="radios" role="radiogroup" aria-label="看图功能" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <button type="button" role="radio" aria-checked="${visionOn}" class="${visionOn ? 'on' : ''}" data-act="visionSet" data-v="on" ${hasVision ? '' : 'disabled'}>开启</button>
+            <button type="button" role="radio" aria-checked="${!visionOn}" class="${!visionOn ? 'on' : ''}" data-act="visionSet" data-v="off" ${hasVision ? '' : 'disabled'}>关闭（只能文字）</button></div>
+          <div class="muted" style="font-size:12px">${hasVision ? '这个模型带了看图组件，开启后可以发图片、截图问它看，但要多占 1–2 GB 显存。只聊文字可以关掉，把显存留给模型和更长的上下文。' : '这个模型文件夹里没有看图组件（mmproj），只能文字对话。'}</div></div>
+        <div class="stack" style="gap:8px"><div class="between"><div class="t" style="font-size:14px">LoRA 微调</div><button class="btn sm" data-act="addLora">+ 添加 LoRA</button></div>
+          <div class="muted" style="font-size:12px">只支持 GGUF 格式，而且要和这个模型配套，加好后运行日志会显示「LoRA 已加载」，只对当前模型生效。</div></div>
+        <div class="stack" style="gap:8px"><div class="t" style="font-size:14px">加载方式（--no-mmap）</div>
+          <div class="radios" role="radiogroup" aria-label="加载方式" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+            <button type="button" role="radio" aria-checked="${loadMode === 'auto'}" class="${loadMode === 'auto' ? 'on' : ''}" data-act="loadMode" data-v="auto">自动（现在${m && m.info.total_bytes <= 16 * GB ? '加' : '不加'} --no-mmap）</button>
+            <button type="button" role="radio" aria-checked="${loadMode === 'never'}" class="${loadMode === 'never' ? 'on' : ''}" data-act="loadMode" data-v="never">总是加 --no-mmap</button>
+            <button type="button" role="radio" aria-checked="${loadMode === 'always'}" class="${loadMode === 'always' ? 'on' : ''}" data-act="loadMode" data-v="always">不加（保留 mmap）</button></div>
+          <div class="muted" style="font-size:12px">--no-mmap：启动时把模型整块读进内存，加载更快（尤其是机械硬盘），但内存要放得下整个模型。保留 mmap：按需从硬盘读取，省内存，但首次回答可能慢。「自动」会在模型不超过 16 GB 时自动加 --no-mmap，只对这个模型生效。</div></div>
+        ${argsHtml(r)}
+      </section>`
+    : '<section class="card"><div class="empty">正在计算…</div></section>';
+  const right = `<section class="card side-card stack" style="gap:20px" aria-label="运行设置">
+    <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度${maxCtx ? ` · 模型最长支持 ${maxCtx >= 1048576 ? Math.round(maxCtx / 1048576) + 'M' : Math.round(maxCtx / 1024) + 'K'}` : ''}</div><div class="radios" role="radiogroup" aria-label="上下文长度" style="grid-template-columns:repeat(5,minmax(0,1fr))">${ctxs}</div><div class="muted" style="font-size:12px">越长越能读长文档，但更占显存。「自动」会选不降速的最大值。</div></div>
+    <div class="stack" style="gap:10px"><div><div class="t" style="font-size:13.5px">思考模式</div><div class="s" style="font-size:12px;color:var(--text-3)">先想再答，更准但更慢（支持的模型才有效）</div></div>
+      <div class="radios" role="radiogroup" aria-label="思考模式">${THINK_LEVELS.map(thinkBtn).join('')}</div></div>
+    <div class="stack" style="gap:10px"><div class="t" style="font-size:13.5px">同时处理几个请求</div>
+      <div class="radios" role="radiogroup" aria-label="同时处理几个请求" style="grid-template-columns:repeat(4,minmax(0,1fr))">${[1, 2, 3, 4].map((v) => `<button type="button" role="radio" aria-checked="${parallel === v}" class="${parallel === v ? 'on' : ''}" data-act="setParallel" data-v="${v}">${v}</button>`).join('')}</div>
+      <div class="muted" style="font-size:12px">一个人聊天用 1 最快。对话和 Agent 同时用，或者开放 API 给几个人用时再调大；几个请求共用上下文和算力。</div></div>
+    ${gpuPickHtml()}
+    ${perfOptsHtml()}
+    <div class="stack" style="gap:8px">
+      <div class="opt"><div><div class="t">开启 API 调用</div><div class="s">让手机、其他电脑和其他软件通过局域网调用这里的 API</div></div><button class="switch ${S.settings?.lan_access ? 'on' : ''}" role="switch" aria-checked="${!!S.settings?.lan_access}" aria-label="开启 API 调用" data-act="toggleLan"></button></div>
+      <div class="muted" style="font-size:12px">API 地址（OpenAI 兼容，Key 随便填）</div>
+      <div class="row" style="gap:8px;align-items:center"><code class="mono" style="font-size:12px;background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:7px 10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">http://127.0.0.1:${S.settings?.port || 8686}/v1</code><button class="btn sm" data-act="copyApi">复制</button></div>
+      <div class="muted" style="font-size:12px">启动模型后才能调用</div>
+    </div>
+    ${runningThis
+      ? `<button class="btn lg block" data-act="stopModel">停止模型</button>${sv.ready ? '<button class="btn primary lg block" data-act="go" data-page="chat">开始对话</button>' : ''}`
+      : `<button class="btn primary lg block" data-act="startModel" ${r.starting || !S.engine || !p ? 'disabled' : ''}>${r.starting ? '正在启动…' : sv.running ? '切换到这个模型' : `启动模型${loadSecs ? `（首次约 ${fmtDur(loadSecs)}）` : ''}`}</button>`}
+  </section>`;
+  return `<div class="split"><div class="stack" style="gap:14px">${left}${logsHtml(r)}</div>${right}</div>`;
+}
+function pageRun() {
+  const r = S.run;
+  const sv = S.server;
+  const locals = (S.local || []).filter((x) => !x.info?.is_diffusion);
+  const packs = S.accelModels || [];
+  // 引擎还没选过：按当前选中的模型推断（strata| / .strata => Strata，否则默认 llama.cpp）
+  if (!r.engine) r.engine = isStrataPath(r.path) ? 'strata' : 'llama';
+  // 还没选模型：给当前引擎选一个能跑的
+  if (!r.path) {
+    if (r.engine === 'strata') {
+      const first = packs.find((x) => x.installed) || packs[0] || (S.strataFiles || [])[0];
+      r.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
+    } else r.path = locals[0]?.path || null;
+  }
+  // 设置里换了模型目录、或模型被删掉：选中的路径不在当前引擎的列表里就回到第一个
+  if (r.path && S.accelModels && r.engine === 'strata' && !isStrataPath(r.path)) {
+    const first = packs.find((x) => x.installed) || packs[0] || (S.strataFiles || [])[0];
+    r.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
+    r.plan = null;
+  } else if (r.path && S.local && r.engine !== 'strata' && !locals.some((x) => x.path === r.path)) {
+    r.path = locals[0]?.path || null;
+    r.plan = null;
+  }
+  // 默认引擎要有分层规划才能显示左栏：没算过就先异步算一次。
+  // planTried 记「这个路径算过了」：算失败（文件坏了等）就不再反复重算，免得渲染死循环
+  if (r.engine !== 'strata' && r.path && !isStrataPath(r.path) && !r.plan && r.planTried !== r.path && !S.planQueued) {
+    S.planQueued = true;
+    r.planTried = r.path;
+    Promise.resolve().then(() => {
+      S.planQueued = false;
+      if (S.page === 'run' && S.run.engine !== 'strata') refreshPlan();
+    });
+  }
+  const info = r.engine === 'strata' ? strataSelInfo() : null;
+  const p = r.engine === 'strata' ? null : r.plan?.plan;
+  const m = r.engine === 'strata' ? null : r.plan?.model;
+  const runningThis = sv.running && sv.model_path === r.path;
+  // 选中的是 Strata 模型时，运行状态由加速引擎自己报（不占 llama-server 的）
+  const strataLive = r.engine === 'strata' ? S.accel?.strata?.running : null;
   const runningPack = !!(strataLive?.running);
   const runningReady = runningThis ? sv.ready : !!strataLive?.ready;
   const runningNow = runningThis || runningPack;
@@ -835,70 +943,50 @@ function pageRun() {
       .then((v) => { S.accelModels = v; if (S.page === 'run') render(); })
       .catch(() => { S.accelModels = []; });
   }
+  // 用户自己的 .strata 文件（Strata 视图的「用自己的模型文件」）
+  if (S.strataFiles === undefined) {
+    S.strataFiles = null;
+    invoke('strata_local_files')
+      .then((v) => { S.strataFiles = v; if (S.page === 'run') render(); })
+      .catch(() => { S.strataFiles = []; });
+  }
 
-  if (!locals.length && !packs.length) {
-    // 和原版一样：左栏说明 + 加速引擎，右栏「运行设置」占位，先告诉人怎么开始
-    return `<div class="page"><h1>运行</h1>${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
-      <div class="split">
-        <div class="stack" style="gap:14px">
-          <section class="card stack" style="gap:8px" aria-label="还没有模型">
-            <h2 style="font-size:18px">还没有模型</h2>
-            <div style="font-size:13px;color:var(--text-2);line-height:1.75">两种方式任选一种：到「模型」页下载通用模型（大多数都能用），或者在下面的「加速引擎」里安装 Strata、直接下载它的专用模型（小显存也能跑大 MoE 模型）。设置里的模型目录会自动扫描，里面的 .gguf 不用再手动导入。</div>
-            <div class="row" style="margin-top:2px"><button class="btn primary" data-act="go" data-page="models">去下载模型</button><button class="btn" data-act="rescanModels">重新扫描模型目录</button></div>
-          </section>
-          ${accelHtml()}
-        </div>
-        <section class="card side-card stack" style="gap:16px" aria-label="运行设置">
-          <div class="stack" style="gap:8px"><div class="muted" style="font-size:13px">运行设置</div>
-            <div style="font-size:12.5px;color:var(--text-2);line-height:1.7">下载好模型后，在这里选上下文长度、思考模式，然后启动。</div></div>
-          <button class="btn primary lg block" disabled>启动模型</button>
-        </section>
-      </div>
+  // 顶部：引擎卡 + 「准备运行」模型下拉框（和官方一致）
+  const engineBox = `<section class="card engine-box">
+    ${enginePickHtml()}
+    <div class="row" style="gap:10px;align-items:center;margin-top:2px">
+      <span class="muted" style="font-size:13px;flex:0 0 auto">${runningNow ? (runningReady ? '正在运行' : '正在加载') : '准备运行'}</span>
+      <label class="sr" for="runSel">选择模型</label>
+      <select id="runSel" class="input" data-change="runSel" style="flex:1;font-size:14px;font-weight:600;max-width:560px">${runModelOptions(r.engine)}</select>
+    </div>
+  </section>`;
+
+  // 一个模型都没有：先告诉人怎么开始
+  if (!locals.length && !packs.length && !(S.strataFiles || []).length) {
+    return `<div class="page">
+      ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
+      <div class="page-head"><h1>运行</h1><button class="btn" data-act="go" data-page="models">管理模型</button></div>
+      ${engineBox}
+      <section class="card stack" style="gap:8px" aria-label="还没有模型">
+        <h2 style="font-size:18px">还没有模型</h2>
+        <div style="font-size:13px;color:var(--text-2);line-height:1.75">任选一种：到「模型」页下载通用模型（大多数都能用，走默认引擎），或者在上面切到 Strata 引擎下载它的专用模型（小显存也能跑大 MoE 模型），也可以直接用硬盘上已有的 .strata / .gguf。设置里的模型目录会自动扫描，里面的 .gguf 不用再手动导入。</div>
+        <div class="row" style="margin-top:2px"><button class="btn primary" data-act="go" data-page="models">去下载模型</button><button class="btn" data-act="rescanModels">重新扫描模型目录</button></div>
+      </section>
     </div>`;
   }
 
-  const ggufOpts = locals.map((x) => `<option value="${esc(x.path)}" ${x.path === r.path ? 'selected' : ''}>${esc(x.name)} · ${esc(x.info.file_type)} · ${fmtGB(x.info.total_bytes)}</option>`).join('');
-  const packOpts = packs.length
-    ? `<optgroup label="Strata 专用模型">${packs.map((x) => `<option value="strata|${esc(x.id)}" ${r.path === `strata|${x.id}` ? 'selected' : ''}>${esc(x.title)} · Strata</option>`).join('')}</optgroup>`
-    : '';
-  const opts = packs.length
-    ? `${ggufOpts ? `<optgroup label="本机模型">${ggufOpts}</optgroup>` : ''}${packOpts}`
-    : ggufOpts;
-  const ctxs = [[0, '自动'], [8192, '8K'], [16384, '16K'], [32768, '32K'], [65536, '64K'], [131072, '128K'], [262144, '256K']]
-    .map(([v, l]) => `<button role="radio" aria-checked="${r.ctx === v}" class="${r.ctx === v ? 'on' : ''}" data-act="ctx" data-v="${v}">${l}</button>`)
-    .join('');
-  const maxCtx = m?.info?.ctx_max;
-  const parallel = Math.min(4, Math.max(1, +(S.settings?.parallel || 1)));
-  const loadMode = S.settings?.load_mode || 'auto';
-  const visionOn = store.get(`vision:${r.path}`, true);
-  const hasVision = !!m?.mmproj;
-  const THINK_LEVELS = [['off', '关'], ['default', '默认'], ['low', '低'], ['mid', '中'], ['high', '高']];
-  const thinkBtn = ([v, l]) => `<button type="button" role="radio" aria-checked="${S.thinkLevel === v}" class="${S.thinkLevel === v ? 'on' : ''}" data-act="thinkLevel" data-v="${v}">${l}</button>`;
+  // 画图 / 视频模型（在「搜索 HuggingFace」里下载的）：不能用对话引擎运行，给一键移过去的按钮
+  const curAll = (S.local || []).find((x) => x.path === r.path);
+  const diffusion = curAll?.info?.is_diffusion;
+  const diffusionCard = `<section class="card diffusion-card">
+      <h2 style="font-size:18px">这是画图 / 视频模型</h2>
+      <p>「${esc(curAll?.name || '')}」是 stable-diffusion 格式的${/h3|ltx|wan|hunyuan|video|vid/i.test(r.path) ? '视频' : '画图'}模型，不能在这里用对话引擎启动（所以会报「不支持这个模型架构」）。</p>
+      <p class="muted" style="font-size:13px">点下面的按钮，把它移到画图 / 视频模型里（不用重新下载）。视频模型还需要配套的文本编码器和 VAE，移过去以后在模型页点「下载」会自动只补缺的部分。</p>
+      <div class="row" style="gap:8px;margin-top:6px"><button class="btn primary" data-act="adoptImageModel" data-path="${esc(r.path)}" ${r.adopting ? 'disabled' : ''}>${r.adopting ? '正在移动…' : '移到视频 / 画图模型'}</button><button class="btn" data-act="go" data-page="models" data-tab="image">查看画图 / 视频模型</button></div>
+      ${r.adoptUnknown ? `<div class="adopt-pick"><label for="adoptFam">认不出这个文件属于哪个模型，请选一下：</label><div class="row" style="gap:8px;margin-top:6px"><select id="adoptFam" class="input" style="max-width:320px">${(S.img?.catalog || []).map((x) => `<option value="${esc(x.id)}">${esc(x.name)}（${x.kind === 'video' ? '视频' : '画图'}）</option>`).join('')}</select><button class="btn primary" data-act="adoptImageModel" data-path="${esc(r.path)}" data-pick="1">移过去</button></div></div>` : ''}
+      ${r.adoptError ? `<div class="pay-err" style="margin-top:10px">${esc(r.adoptError)}</div>` : ''}
+    </section>`;
 
-  const layer = (cls, title, used, cap, note) => `<div class="layer ${cls}">
-      <div class="between"><span>${title}</span><span class="mono" style="font-size:13px">${cap ? `${fmtGB(used)} / ${fmtGB(cap)}` : fmtGB(used)}</span></div>
-      <div class="bar"><i class="c-${cls}" style="width:${cap ? Math.min(100, (used / cap) * 100).toFixed(0) : used > 0 ? 8 : 0}%"></i></div>
-      <div class="note">${esc(note)}</div></div>`;
-
-  const planHtml = pack
-    ? strataPackCard(pack, strataLive, runningPack)
-    : p
-      ? `<div class="stack" style="gap:6px"><h2 style="font-size:18px">自动分层规划</h2><div style="font-size:13px;color:var(--text-2);line-height:1.7">${esc(p.summary)}</div></div>
-       ${layer('gpu', `显卡 · ${esc(g ? g.name : '无独立显卡')}`, p.gpu_bytes + (p.gpu_bytes > 0 ? p.kv_bytes : 0), g ? g.vram_bytes : 0, p.gpu_note)}
-       ${layer('ram', `内存 · ${esc(h?.memory.kind || '')}`, p.ram_bytes, h ? h.memory.total_bytes : 0, p.ram_note)}
-       ${layer('disk', '硬盘 · 按需读取', p.disk_bytes, 0, p.disk_note)}
-       <div class="opt"><div><div class="t">看图功能</div><div class="s">${hasVision ? '模型文件夹里有配套的看图组件（mmproj），打开后对话里可以发图片' : '这个模型文件夹里没有看图组件（mmproj），只能文字对话'}</div></div>
-         <button class="switch ${hasVision && visionOn ? 'on' : ''}" role="switch" aria-checked="${hasVision && visionOn}" aria-label="看图功能" data-act="visionToggle" ${hasVision ? '' : 'disabled'}></button></div>
-       <div class="stack" style="gap:6px"><div class="t" style="font-size:14px">加载方式</div>
-         <div class="radios" role="radiogroup" aria-label="加载方式">${[['auto', '自动'], ['always', '始终映射'], ['never', '不映射']].map(([v, l]) => `<button type="button" role="radio" aria-checked="${loadMode === v}" class="${loadMode === v ? 'on' : ''}" data-act="loadMode" data-v="${v}">${l}</button>`).join('')}</div>
-         <div class="muted" style="font-size:12px">自动：小模型直接读进内存（更快的首次加载）；不映射：整文件读进内存，需要足够内存；始终映射：按需从硬盘读，内存占用更低。</div></div>
-       <div class="muted" style="font-size:12.5px;line-height:1.7">LoRA：想微调这个模型的话，把 LoRA 适配器 .gguf 放到模型同一个文件夹，启动时会自动带上（在「高级：启动参数」里也可以手动加 <code>--lora</code>）。</div>
-       ${argsHtml(r)}`
-      : '<div class="empty">正在计算…</div>';
-
-  // 首次加载时间：固态约 1.5 GB/s，机械硬盘约 0.15 GB/s
-  const mdisk = m ? diskOfPath(m.path) : null;
-  const loadSecs = m ? Math.round(m.info.total_bytes / GB / (mdisk && !mdisk.is_ssd ? 0.15 : 1.5) + 5) : 0;
   const stats = r.stats;
   const monitor = sv.running
     ? `<section class="card monitor" aria-label="运行状态">
@@ -911,55 +999,18 @@ function pageRun() {
       </section>`
     : '';
 
-  // 画图 / 视频模型（在「搜索 HuggingFace」里下载的）：不能用对话引擎运行，给一键移过去的按钮
-  const cur = locals.find((x) => x.path === r.path);
-  const diffusion = cur?.info?.is_diffusion;
-  const diffusionCard = `<section class="card diffusion-card">
-      <h2 style="font-size:18px">这是画图 / 视频模型</h2>
-      <p>「${esc(cur?.name || '')}」是 stable-diffusion 格式的${/h3|ltx|wan|hunyuan|video|vid/i.test(r.path) ? '视频' : '画图'}模型，不能在这里用对话引擎启动（所以会报「不支持这个模型架构」）。</p>
-      <p class="muted" style="font-size:13px">点下面的按钮，把它移到画图 / 视频模型里（不用重新下载）。视频模型还需要配套的文本编码器和 VAE，移过去以后在模型页点「下载」会自动只补缺的部分。</p>
-      <div class="row" style="gap:8px;margin-top:6px"><button class="btn primary" data-act="adoptImageModel" data-path="${esc(r.path)}" ${r.adopting ? 'disabled' : ''}>${r.adopting ? '正在移动…' : '移到视频 / 画图模型'}</button><button class="btn" data-act="go" data-page="models" data-tab="image">查看画图 / 视频模型</button></div>
-      ${r.adoptUnknown ? `<div class="adopt-pick"><label for="adoptFam">认不出这个文件属于哪个模型，请选一下：</label><div class="row" style="gap:8px;margin-top:6px"><select id="adoptFam" class="input" style="max-width:320px">${(S.img?.catalog || []).map((x) => `<option value="${esc(x.id)}">${esc(x.name)}（${x.kind === 'video' ? '视频' : '画图'}）</option>`).join('')}</select><button class="btn primary" data-act="adoptImageModel" data-path="${esc(r.path)}" data-pick="1">移过去</button></div></div>` : ''}
-      ${r.adoptError ? `<div class="pay-err" style="margin-top:10px">${esc(r.adoptError)}</div>` : ''}
-    </section>`;
+  const body = diffusion
+    ? diffusionCard
+    : `${r.error ? runErrorHtml(r.error) : ''}
+    ${r.starting || (runningThis && !sv.ready) ? `<section class="card loadcard" id="loadcard" aria-live="polite">${loadHtml()}</section>` : ''}
+    ${r.engine === 'strata' ? runStrataHtml(info, strataLive, runningPack) : r.engine === 'magnitude' ? runMagnitudeHtml() : runLlamaView(r, sv, p, m)}`;
 
   return `<div class="page">
     ${!S.engine ? engineCard() : engineHealthWarn() || engineGpuWarn()}
-    <div class="page-head">
-      <div class="stack" style="gap:6px"><div class="muted" style="font-size:13px">${runningNow ? (runningReady ? '正在运行' : '正在加载') : '准备运行'}${pack ? ' · 引擎：Strata' : ' · 引擎：llama.cpp'}</div>
-        <label class="sr" for="runSel">选择模型</label><select id="runSel" class="input" data-change="runSel" style="font-size:15px;font-weight:600;max-width:640px">${opts}</select>
-        ${locals.length + packs.length > 1 ? `<div class="muted" style="font-size:12px">共 ${locals.length + packs.length} 个模型，在上面的下拉框里切换</div>` : ''}</div>
-      <button class="btn" data-act="go" data-page="models">管理模型</button>
-    </div>
-    ${diffusion ? diffusionCard : `${r.error ? runErrorHtml(r.error) : ''}
-    ${r.starting || (runningThis && !sv.ready) ? `<section class="card loadcard" id="loadcard" aria-live="polite">${loadHtml()}</section>` : ''}
-    <div class="split">
-      <div class="stack" style="gap:14px">
-        <section class="card stack" style="gap:16px" aria-label="自动分层规划">${planHtml}</section>
-        ${pack ? '' : accelHtml()}
-      </div>
-      ${pack ? strataSideHtml(pack, strataLive, runningPack) : `<section class="card side-card stack" style="gap:20px" aria-label="运行设置">
-        <div class="stack" style="gap:10px"><div class="muted" style="font-size:13px">上下文长度${p ? ` · 当前 ${p.ctx / 1024}K` : ''}${maxCtx ? ` · 模型最大支持 ${Math.round(maxCtx / 1024)}K` : ''}</div><div class="radios" role="radiogroup" aria-label="上下文长度">${ctxs}</div><div class="muted" style="font-size:12px">越长越能读长文档，但更占显存。「自动」会选不降速的最大值。</div></div>
-        <div class="stack" style="gap:10px"><div><div class="t" style="font-size:13.5px">思考模式</div><div class="s" style="font-size:12px;color:var(--text-3)">先想再答，会更慢更准（支持的模型才有效）</div></div>
-          <div class="radios" role="radiogroup" aria-label="思考模式">${THINK_LEVELS.map(thinkBtn).join('')}</div></div>
-        <div class="stack" style="gap:10px"><div class="t" style="font-size:13.5px">同时处理几个请求</div>
-          <div class="radios" role="radiogroup" aria-label="同时处理几个请求">${[1, 2, 3, 4].map((v) => `<button type="button" role="radio" aria-checked="${parallel === v}" class="${parallel === v ? 'on' : ''}" data-act="setParallel" data-v="${v}">${v}</button>`).join('')}</div>
-          <div class="muted" style="font-size:12px">同时处理 ${parallel} 个请求，改了要重新启动模型才生效。</div></div>
-        ${gpuPickHtml()}
-        ${perfOptsHtml()}
-        <div class="stack" style="gap:8px">
-          <div class="opt"><div><div class="t">开启 API 调用</div><div class="s">让手机、其他电脑和其他软件通过局域网访问 API</div></div><button class="switch ${S.settings?.lan_access ? 'on' : ''}" role="switch" aria-checked="${!!S.settings?.lan_access}" aria-label="开启 API 调用" data-act="toggleLan"></button></div>
-          <div class="row" style="gap:8px;align-items:center"><code class="mono" style="font-size:12px;background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:7px 10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">http://127.0.0.1:${S.settings?.port || 8686}/v1</code><button class="btn sm" data-act="copyApi">复制</button></div>
-          <div class="muted" style="font-size:12px">OpenAI 兼容接口，启动模型后才能调用。</div>
-        </div>
-        <div class="est"><div class="stat">${S.server.ready && S.server.model_path === r.path && r.lastTps ? `<span>实际速度</span><b>${r.lastTps.toFixed(1)} tok/s</b>` : `<span>预计速度</span><b>${p ? fmtTps(p.est_tps).replace('约 ', '') : '—'}</b>`}</div><div class="stat"><span>首次加载</span><b>${loadSecs ? `约 ${fmtDur(loadSecs)}` : '—'}</b></div></div>
-        ${runningThis
-          ? `<button class="btn lg block" data-act="stopModel">停止模型</button>${sv.ready ? '<button class="btn primary lg block" data-act="go" data-page="chat">开始对话</button>' : ''}`
-          : `<button class="btn primary lg block" data-act="startModel" ${r.starting || !S.engine || !p ? 'disabled' : ''}>${r.starting ? '正在启动…' : sv.running ? '切换到这个模型' : '启动模型'}</button>`}
-      </section>`}
-    </div>`}
+    <div class="page-head"><h1>运行</h1><button class="btn" data-act="go" data-page="models">管理模型</button></div>
+    ${engineBox}
+    ${body}
     ${monitor}
-    <details data-open="logsOpen" ${r.logsOpen ?? r.error ? 'open' : ''}><summary>运行日志</summary><div class="logs" id="logs" style="margin-top:10px">${S.logs.slice(-200).map(logLine).join('\n')}</div></details>
   </div>`;
 }
 
@@ -1073,7 +1124,7 @@ function perfOptsHtml() {
   const kv = s.perf_kv || 'q8_0';
   const kvBtn = (v, label) => `<button type="button" class="${kv === v ? 'on' : ''}" role="radio" aria-checked="${kv === v}" data-act="setPerf" data-k="kv" data-v="${v}">${label}</button>`;
   return `<details class="perf-opts" ${S.run.perfOpen ? 'open' : ''}>
-    <summary><span class="t">推理加速与稳定性</span><span class="s">Flash Attention ${fa ? '开' : '关'} · KV 缓存 ${{ q8_0: 'Q8', f16: 'F16', q4_0: 'Q4' }[kv]} · 崩溃自动重启 ${s.auto_restart === false ? '关' : '开'}</span></summary>
+    <summary><span class="t">推理加速与稳定性</span><span class="s">Flash Attention ${fa ? '开' : '关'} · KV 缓存 ${{ q8_0: 'Q8', f16: 'F16', q4_0: 'Q4' }[kv]} · 投机解码 关 · 崩溃自动重启 ${s.auto_restart === false ? '关' : '开'}</span></summary>
     <div class="perf-body">
     <div class="opt"><div><div class="t">Flash Attention</div><div class="s">更快、更省显存，建议一直开着</div></div><button class="switch ${fa ? 'on' : ''}" role="switch" aria-checked="${fa}" aria-label="Flash Attention" data-act="setPerf" data-k="fa"></button></div>
     <div class="stack" style="gap:6px"><div class="t" style="font-size:14px">KV 缓存精度</div><div class="radios" role="radiogroup" aria-label="KV 缓存精度">${kvBtn('q8_0', 'Q8（推荐）')}${kvBtn('f16', 'F16 最准')}${kvBtn('q4_0', 'Q4 最省')}</div>
@@ -1495,7 +1546,8 @@ async function loadLocal() {
 }
 async function refreshPlan() {
   const r = S.run;
-  if (!r.path || String(r.path).startsWith('strata|')) {
+  // Strata 模型（专用包 / 自己的 .strata 文件）没有 llama.cpp 的分层规划可算
+  if (!r.path || isStrataPath(r.path)) {
     render();
     return;
   }
@@ -1681,12 +1733,6 @@ const actions = {
     if (S.server.running) S.run.perfDirty = true;
     render();
   },
-  // 看图开关：按模型单独记，关掉后重新启动就不带 mmproj
-  visionToggle: () => {
-    const key = `vision:${S.run.path}`;
-    store.set(key, !store.get(key, true));
-    render();
-  },
   pickGpu: async (d) => {
     const s = S.settings;
     const gpus = (S.engCheck?.gpus || []).map((g) => g.id);
@@ -1855,13 +1901,67 @@ const actions = {
     if (S.accel?.strata?.running?.running) toast('重新启动模型后生效');
     render();
   },
-  // 看图：模型文件夹里有看图组件（mmproj / Vision 包）才能开
-  strataVision: async () => {
-    if (!S.settings) return;
-    S.settings.strata_vision = strataSetting('strata_vision', 'on') === 'off' ? 'on' : 'off';
-    await call('save_settings', { settings: S.settings });
-    if (S.accel?.strata?.running?.running) toast('重新启动模型后生效');
+  // 看图功能（默认引擎）：按模型单独记，开启/关闭（只能文字）两档，和官方一致
+  visionSet: (d) => {
+    store.set(`vision:${S.run.path}`, d.v === 'on');
+    if (S.server.running && S.server.model_path === S.run.path) {
+      S.run.perfDirty = true; // 借「重新启动模型后生效」的提示条：看图组件是启动参数，要重启才生效
+      toast('看图功能已修改，重新启动模型后生效', 5000);
+    }
     render();
+  },
+  // 顶部引擎卡：默认（llama.cpp）/ Strata / Magnitude（Basalt 只支持 RTX 50 系，本机 AMD 不提供）
+  enginePick: (d) => {
+    if (S.run.engine === d.e) return;
+    S.run.engine = d.e;
+    S.run.error = '';
+    // 换了引擎：当前模型新引擎跑不了就自动换一个能跑的
+    if (d.e === 'strata') {
+      if (!isStrataPath(S.run.path)) {
+        const first = (S.accelModels || []).find((x) => x.installed) || (S.accelModels || [])[0] || (S.strataFiles || [])[0];
+        S.run.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
+        S.run.plan = null;
+      }
+    } else {
+      const locals = (S.local || []).filter((x) => !x.info?.is_diffusion);
+      if (!locals.some((x) => x.path === S.run.path)) {
+        S.run.path = locals[0]?.path || null;
+        S.run.plan = null;
+      }
+    }
+    render();
+    if (S.run.engine !== 'strata' && S.run.path && !String(S.run.path).startsWith('strata|') && !S.run.plan) refreshPlan();
+  },
+  // 「选择模型文件...」：挑一个硬盘上的 .strata / .gguf，选中后用 Strata 运行
+  pickStrataFile: async () => {
+    try {
+      const p = await invoke('pick_strata_file');
+      if (!p) return;
+      S.strataFiles = (S.strataFiles || []).filter((x) => x.path !== p);
+      const name = String(p).split(/[\\/]/).pop();
+      S.strataFiles = [{ path: p, name, bytes: 0 }, ...S.strataFiles].sort((a, b) => a.path.localeCompare(b.path));
+      S.run.engine = 'strata';
+      S.run.path = p;
+      S.run.plan = null;
+      render();
+      toast('已选中，点右边的「用 Strata 运行」', 5000);
+    } catch {}
+  },
+  // 「+ 添加 LoRA」：挑一个 GGUF 格式的 LoRA 适配器，追加到 --lora 启动参数里
+  addLora: async () => {
+    const r = S.run;
+    if (!r.plan) return;
+    try {
+      const p = await invoke('pick_gguf');
+      if (!p) return;
+      const saved = r.plan.custom_args || '';
+      const next = (saved ? saved + ' ' : '') + `--lora "${p}"`;
+      const dropped = await call('set_custom_args', { path: r.path, args: next });
+      r.argsOpen = true;
+      r.argsDraft = next;
+      toast(dropped.length ? `已添加（${dropped.join(' ')} 由软件管理，已忽略）` : 'LoRA 已加入启动参数，重新启动模型后生效', 5000);
+      await refreshPlan();
+    } catch {}
   },
   newChat: () => {
     newChat();
@@ -2029,10 +2129,6 @@ const actions = {
     render();
   },
   kbOpen: () => call('kb_open'),
-  accelTab: (d) => {
-    S.accelTab = d.t === 'magnitude' ? 'magnitude' : 'strata';
-    render();
-  },
   accelCheck: async () => {
     S.accel = await call('accel_check');
     render();
@@ -2099,7 +2195,8 @@ const actions = {
     // Strata 的运行设置：上下文长度 / 思考模式 / 看图。专用模型没带看图组件时明确传 off，
     // 免得对话页以为能发图片
     const pack = family ? (S.accelModels || []).find((x) => x.family === family && x.model === model) : null;
-    const ctx = pack ? strataCtxTokens() : S.run.ctx || 0;
+    // Strata 的上下文长度用自己的设置（专用包和自己的 .strata 文件都一样）
+    const ctx = engine === 'strata' ? strataCtxTokens() : S.run.ctx || 0;
     const think = engine === 'strata' ? strataSetting('strata_think', 'default') : '';
     const vision = engine !== 'strata'
       ? ''
@@ -2185,8 +2282,8 @@ const changeHandlers = {
   runSel: (el) => {
     S.run.path = el.value;
     S.run.error = '';
-    // Strata 专用模型没有 llama.cpp 的分层规划可算
-    if (String(el.value).startsWith('strata|')) {
+    // Strata 模型（专用包 / 自己的 .strata 文件）没有 llama.cpp 的分层规划可算
+    if (isStrataPath(el.value)) {
       S.run.plan = null;
       render();
       return;

@@ -545,14 +545,64 @@ pub(crate) fn fetch_files(
 ) -> Result<Vec<PathBuf>, String> {
     hub::fetch_files(ctx, repo, files, dir, id, cancel, progress)
 }
+// 用户自己的 .strata 模型文件（模型目录里、Strata 数据目录之外的）：
+// Strata 运行页的「用自己的模型文件」列表和下拉框用它。Strata 数据目录里的文件
+// 按专用模型（strata|id）管理，不在这里重复列出
+fn strata_local_files(ctx: &Ctx) -> Reply {
+    let root = base(ctx)?;
+    let mut out = Vec::new();
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<Value>) {
+        let Ok(read) = fs::read_dir(dir) else { return };
+        let mut subdirs = Vec::new();
+        for entry in read.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name == "strata" || name.starts_with("strata-") {
+                        continue;
+                    }
+                    if depth > 0 {
+                        subdirs.push(path);
+                    }
+                }
+                Ok(_) => {
+                    let is_strata = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("strata"));
+                    if is_strata {
+                        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        out.push(json!({
+                            "path": path.to_string_lossy(),
+                            "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                            "bytes": bytes,
+                        }));
+                    }
+                }
+                Err(_) => (),
+            }
+        }
+        for sub in subdirs {
+            walk(&sub, depth.saturating_sub(1), out);
+        }
+    }
+    walk(&root, 3, &mut out);
+    out.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
+    Ok(json!(out))
+}
 pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &tauri::AppHandle) -> Option<Reply> {
     Some(match cmd {
         "get_catalog" => catalog(ctx),
         "list_local" => list(ctx),
         "scan_models" => scan(ctx),
         "remove_local" => remove(ctx, a),
+        "strata_local_files" => strata_local_files(ctx),
         "pick_gguf" => Ok(json!(rfd::FileDialog::new()
             .add_filter("GGUF", &["gguf"])
+            .pick_file())),
+        "pick_strata_file" => Ok(json!(rfd::FileDialog::new()
+            .add_filter("Strata 模型", &["strata", "gguf"])
             .pick_file())),
         "import_path" => {
             argument(a, "path").and_then(|p| register(ctx, Path::new(p), true, Value::Null, None, true))
