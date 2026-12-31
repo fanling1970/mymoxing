@@ -622,6 +622,11 @@ async function streamOnce(convo, tools, ai, mi, meter, opt = {}) {
 }
 
 async function streamReply(c) {
+  // 工作区对话：用 Agent 的工具集（读写工作区文件、执行命令等）跑任务循环
+  if (c.ws) {
+    if (!S.wss.includes(c.ws)) c.ws = '';
+    else return runAgent(c);
+  }
   const ai = { role: 'assistant', content: '', reasoning: '', steps: [], done: false };
   c.messages.push(ai);
   const mi = c.messages.length - 1;
@@ -784,10 +789,16 @@ function toolMenuHtml() {
 
 // ------------------------------------------------------------------ 输入框下方的开关
 function composerBar() {
+  const c = typeof curChat === 'function' ? curChat() : null;
+  const wsChat = !!(c && c.ws && S.wss.includes(c.ws));
+  const wsPerm = wsChat
+    ? `<select class="ag-perm ${agPerm()}" data-change="agPerm" aria-label="工作区权限" title="${esc(AG_PERMS[agPerm()].note)}">${Object.entries(AG_PERMS).map(([k, v]) => `<option value="${k}" ${agPerm() === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select>`
+    : '';
   return `<div class="cbar">
     <button type="button" class="cbtn" data-act="attach" title="上传图片或文档（也可以拖进窗口、粘贴截图）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6L15 7"/></svg>附件</button>
     <div class="tool-pop-wrap"><button type="button" class="cbtn ${S.useTools ? 'on' : ''}" data-act="toolMenu" aria-haspopup="true" aria-expanded="${!!S.toolMenu}" title="选择模型可以调用哪些工具"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 13l-8 8-3-3 8-8-1.3-1.3zM3 21l6-6"/></svg>工具${S.useTools ? `<span class="tool-cnt">${Object.keys(TOOL_DEFS).filter(toolOn).length}</span>` : ''}<span class="caret">▴</span></button>${S.toolMenu ? toolMenuHtml() : ''}</div>
-    <button type="button" class="cbtn ${S.useComputer ? 'on warn' : ''}" data-act="toggleComputer" aria-pressed="${S.useComputer}" title="让模型看屏幕、操作鼠标键盘（需要能看图的模型）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>操作电脑</button>
+    ${wsPerm}
+    ${wsChat ? '' : `<button type="button" class="cbtn ${S.useComputer ? 'on warn' : ''}" data-act="toggleComputer" aria-pressed="${S.useComputer}" title="让模型看屏幕、操作鼠标键盘（需要能看图的模型）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>操作电脑</button>`}
     <button type="button" class="cbtn ${S.chatMedia === 'image' ? 'on' : ''}" data-act="toggleChatMedia" data-k="image" aria-pressed="${S.chatMedia === 'image'}" title="打开后，发的每句话都会用来画图；附一张图片说「把…改成…」就能改图"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.8"/><path d="M21 15l-5-5L5 21"/></svg>画图</button>
     <button type="button" class="cbtn ${S.chatMedia === 'video' ? 'on' : ''}" data-act="toggleChatMedia" data-k="video" aria-pressed="${S.chatMedia === 'video'}" title="打开后，发的每句话都会用来生成视频；附上一张图片可以让它动起来"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="2"/><path d="M16 10l6-3v10l-6-3z"/></svg>视频</button>
     <button type="button" class="cbtn ${chatCfgActive() ? 'on' : ''}" data-act="openChatCfg" title="自定义系统提示词、温度等模型参数"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>对话设置</button>
@@ -961,7 +972,7 @@ async function saveViewerImage() {
 
 Object.assign(actions, {
   viewImage: (d) => {
-    const list = d.g === 'pending' ? S.pending : (S.page === 'agent' ? curTask() : curChat())?.messages[+d.g]?.attachments;
+    const list = d.g === 'pending' ? S.pending : curChat()?.messages[+d.g]?.attachments;
     const imgs = (list || []).filter((a) => a.kind === 'image');
     if (imgs.length) openViewer(imgs, +d.i || 0);
   },

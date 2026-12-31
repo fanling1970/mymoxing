@@ -98,7 +98,7 @@ async function loadImageData(force = false) {
   jobs.push(invoke('image_status').then((st) => (S.img.status = st)).catch(() => {}));
   jobs.push(invoke('list_loras').then((l) => (S.img.loras = l)).catch(() => (S.img.loras = [])));
   await Promise.all(jobs);
-  if (S.page === 'image' || S.page === 'video' || (S.page === 'models' && S.modelsTab === 'image')) {
+  if (S.page === 'image' || S.page === 'video' || S.page === 'edit' || (S.page === 'models' && S.modelsTab === 'image')) {
     render();
     fillThumbs();
   }
@@ -171,17 +171,19 @@ function imgEngineNotice() {
 function pageImage() {
   const kind = mediaKind();
   const video = kind === 'video';
-  const word = video ? '视频' : '画图';
+  const edit = S.page === 'edit';
+  const word = edit ? '改图' : video ? '视频' : '画图';
   const f = imgForm(kind);
   const e = S.img.engine;
-  if (!S.img.catalog || e === undefined) return `<div class="page"><h1>${word}</h1><div class="empty">正在读取…</div></div>`;
+  if (!S.img.catalog || e === undefined) return `<div class="page"><h1>${edit ? '图片编辑' : word}</h1><div class="empty">正在读取…</div></div>`;
   const inst = installedImageModels(kind);
-  const modeTabs = video ? '' : `<div class="seg-tabs" role="tablist" aria-label="画图方式"><button role="tab" class="${S.img.mode !== 'canvas' ? 'on' : ''}" data-act="imgMode" data-m="form">表单</button><button role="tab" class="${S.img.mode === 'canvas' ? 'on' : ''}" data-act="imgMode" data-m="canvas">画布</button></div>`;
-  const head = `<div class="page-head"><h1>${video ? '生成视频' : '画图'}</h1>${modeTabs}<div class="row">${S.img.status.running ? `<button class="btn" data-act="stopImage" title="释放模型占用的显存">停止${word}引擎</button>` : ''}<button class="btn" data-act="openImagesDir">打开作品文件夹</button><button class="btn" data-act="go" data-page="models" data-tab="image">下载${word}模型</button></div></div>`;
-  if (e === null) return `<div class="page">${head}${imgEngineNotice()}${inst.length ? '' : imgNoModel(kind)}</div>`;
-  if (!inst.length) return `<div class="page">${head}${imgNoModel(kind)}</div>`;
+  const modeTabs = video || edit ? '' : `<div class="seg-tabs" role="tablist" aria-label="画图方式"><button role="tab" class="${S.img.mode !== 'canvas' ? 'on' : ''}" data-act="imgMode" data-m="form">表单</button><button role="tab" class="${S.img.mode === 'canvas' ? 'on' : ''}" data-act="imgMode" data-m="canvas">画布</button></div>`;
+  const head = `<div class="page-head"><h1>${edit ? '图片编辑' : video ? '生成视频' : '画图'}</h1>${modeTabs}<div class="row">${S.img.status.running ? `<button class="btn" data-act="stopImage" title="释放模型占用的显存">停止${word}引擎</button>` : ''}<button class="btn" data-act="openImagesDir">打开作品文件夹</button><button class="btn" data-act="go" data-page="models" data-tab="image">下载${edit ? '改图' : word}模型</button></div></div>`;
+  if (e === null) return `<div class="page">${head}${imgEngineNotice()}${inst.length ? '' : imgNoModel(kind, edit)}</div>`;
+  if (!inst.length) return `<div class="page">${head}${imgNoModel(kind, edit)}</div>`;
 
-  if (!inst.some((x) => x.key === f.model)) f.model = inst[0].key;
+  // 编辑页优先选能改图的模型（Qwen-Image-Edit、FLUX.2 klein 这类）
+  if (!inst.some((x) => x.key === f.model)) f.model = (edit ? inst.find((x) => x.m.edit) || inst[0] : inst[0]).key;
   const cur = inst.find((x) => x.key === f.model);
   if (!video && S.img.mode === 'canvas' && typeof pageCanvas === 'function') return pageCanvas(head, inst, f, cur);
   const steps = f.steps || cur.m.steps;
@@ -201,12 +203,14 @@ function pageImage() {
       ${custom ? `<div class="row" style="gap:8px;margin-top:8px;align-items:center"><input class="input mono" data-imgf="cw" type="number" min="256" max="4096" step="64" value="${esc(f.cw || 1024)}" aria-label="宽" style="width:100px"><span class="muted">×</span><input class="input mono" data-imgf="ch" type="number" min="256" max="4096" step="64" value="${esc(f.ch || 1024)}" aria-label="高" style="width:100px"></div>` : ''}
       <div class="help" style="margin-top:6px">实际尺寸 ${dw}×${dh}${dw * dh > 6e6 ? '。4K 出图比 1K 慢十几倍、显存占用也大很多，建议先用 1K 出满意的图，再用同样的种子出 4K' : dw * dh > 2.5e6 ? '。2K 比 1K 慢 3–4 倍' : ''}${custom ? '（宽高会自动取 64 的倍数）' : ''}</div><div>`;
   }
-  const needRef = (cur.m.edit_only && (video ? !f.initImage : !f.refImage)) || (video && cur.m.refs > 0 && !(f.refImages || []).length);
+  const needRef = edit
+    ? !f.refImage
+    : (cur.m.edit_only && (video ? !f.initImage : !f.refImage)) || (video && cur.m.refs > 0 && !(f.refImages || []).length);
   const busy = S.img.busy && S.img.busyKind === kind;
   const otherBusy = S.img.busy && S.img.busyKind !== kind;
   const btn = busy
     ? `<button class="btn lg" data-act="${video ? 'cancelVideo' : 'stopImage'}" style="width:100%">停止</button>`
-    : `<button class="btn primary lg" data-act="generateImage" style="width:100%" ${f.prompt.trim() && !otherBusy && !needRef ? '' : 'disabled'}>${otherBusy ? '正在生成图片…' : needRef ? (video ? (cur.m.refs > 0 ? '先上传参考图片' : '先上传第一帧图片') : '先选一张要修改的图片') : f.refImage ? (cur.m.edit ? '修改图片' : '按参考图重画') : '生成'}</button>`;
+    : `<button class="btn primary lg" data-act="generateImage" style="width:100%" ${f.prompt.trim() && !otherBusy && !needRef ? '' : 'disabled'}>${otherBusy ? '正在生成图片…' : needRef ? (edit ? '先选一张要修改的图片' : video ? (cur.m.refs > 0 ? '先上传参考图片' : '先上传第一帧图片') : '先选一张要修改的图片') : f.refImage ? (edit || cur.m.edit ? '开始修改' : '按参考图重画') : '生成'}</button>`;
   const extra = video
     ? `<div class="img-3">
           <div class="field"><label for="imgSteps">步数</label><input class="input mono" id="imgSteps" data-imgf="steps" type="number" min="1" max="60" value="${steps}"></div>
@@ -227,18 +231,18 @@ function pageImage() {
           <div class="field"><label for="imgCount">张数</label><select class="input" id="imgCount" data-change="imgCount">${[1, 2, 3, 4].map((n) => `<option ${+f.count === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
           <div class="field"><label for="imgSeed">种子</label><input class="input mono" id="imgSeed" data-imgf="seed" placeholder="随机" value="${esc(f.seed)}"></div>
         </div>
-        <div class="field"><label>${cur.m.edit_only ? '要修改的图片' : '参考图片（可选）'}</label>
-          ${f.refImage ? `<div class="vid-init"><img src="${f.refImage}" alt=""><button class="btn sm" data-act="clearRefImage">去掉</button></div>` : `<button class="btn" data-act="pickRefImage" style="width:100%">${cur.m.edit ? '上传一张图片，用一句话修改它' : '上传一张图片，在它的基础上重画'}</button>`}
-          <div class="help">${cur.m.edit ? '例如：把背景换成海边 / 给她戴上墨镜 / 把图里的字改成“新年快乐”。' : f.refImage ? '' : editModelHint + '。'}</div>
+        <div class="field"><label>${edit || cur.m.edit_only ? '要修改的图片' : '参考图片（可选）'}</label>
+          ${f.refImage ? `<div class="vid-init"><img src="${f.refImage}" alt=""><button class="btn sm" data-act="clearRefImage">去掉</button></div>` : `<button class="btn" data-act="pickRefImage" style="width:100%">${edit || cur.m.edit ? '上传一张图片，用一句话修改它' : '上传一张图片，在它的基础上重画'}</button>`}
+          <div class="help">${edit || cur.m.edit ? '例如：把背景换成海边 / 给她戴上墨镜 / 把图里的字改成“新年快乐”。' : f.refImage ? '' : editModelHint + '。'}</div>
           ${f.refImage && !cur.m.edit ? `<label class="help" for="imgStrength" style="display:block;margin-top:6px">重画幅度：<b>${Math.round((+f.strength || 0.6) * 100)}%</b>（越大越不像原图）</label><input id="imgStrength" type="range" min="0.2" max="0.95" step="0.05" value="${+f.strength || 0.6}" data-change="imgStrength" style="width:100%">` : ''}
         </div>`;
   return `<div class="page img-page">${head}
     <div class="img-wrap">
       <section class="card img-form">
         <div class="field"><label for="imgModel">模型</label><select class="input" id="imgModel" data-change="imgModel">${opts}</select></div>
-        <div class="field"><label for="imgPrompt">${video ? '描述视频里发生的事' : '描述你想要的画面'}</label>
-          <textarea class="input" id="imgPrompt" data-imgf="prompt" rows="5" placeholder="${video ? '例如：一只橘猫在草地上追蝴蝶，镜头跟随，阳光明媚，电影感' : '例如：一只橘猫在樱花树下睡觉，阳光透过花瓣，水彩风格'}">${esc(f.prompt)}</textarea>
-          <div class="help">${cur.m.id === 'flux1-schnell' ? 'FLUX 对英文提示词效果最好。' : '可以直接写中文。'}${video ? '写清楚主体、动作、镜头和氛围，效果更好。' : '写清楚主体、场景、风格、光线，效果更好。'}</div></div>
+        <div class="field"><label for="imgPrompt">${edit ? '描述要怎么改这张图' : video ? '描述视频里发生的事' : '描述你想要的画面'}</label>
+          <textarea class="input" id="imgPrompt" data-imgf="prompt" rows="5" placeholder="${edit ? '例如：把背景换成海边 / 给她戴上墨镜 / 把图里的字改成“新年快乐”' : video ? '例如：一只橘猫在草地上追蝴蝶，镜头跟随，阳光明媚，电影感' : '例如：一只橘猫在樱花树下睡觉，阳光透过花瓣，水彩风格'}">${esc(f.prompt)}</textarea>
+          <div class="help">${cur.m.id === 'flux1-schnell' ? 'FLUX 对英文提示词效果最好。' : '可以直接写中文。'}${edit ? (cur.m.edit ? '只写要改的地方，其余保持不变。' : editModelHint + '。') : video ? '写清楚主体、动作、镜头和氛围，效果更好。' : '写清楚主体、场景、风格、光线，效果更好。'}</div></div>
         <details ${f.negative ? 'open' : ''}><summary class="muted" style="font-size:13px;cursor:pointer">不想出现的内容（反向提示词）</summary>
           <textarea class="input" id="imgNeg" data-imgf="negative" rows="2" style="margin-top:8px" placeholder="${video ? '例如：画面闪烁，模糊，变形，静止不动，字幕，水印' : '例如：模糊，变形，多余的手指，水印'}">${esc(f.negative)}</textarea></details>
         <div class="field"><label>${video ? '画面尺寸' : f.refImage ? '画面比例' : '画面比例和清晰度'}</label><div class="chips">${sizes}</div></div>

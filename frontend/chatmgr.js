@@ -37,10 +37,41 @@ function chatMatches(c) {
 S.chatListCollapsed = store.get('chatListCollapsed', false);
 S.chatSel = null; // 批量管理时选中的对话 id（Set）；null = 不在批量模式
 
+// ------------------------------------------------------------------ 工作区文件夹
+// 对话可以属于一个工作区（c.ws = 文件夹路径）：左侧按文件夹分组，模型能读写里面的文件
+S.wss = store.get('chatWss', []);
+S.wsCollapsed = new Set(store.get('wsCollapsed', []));
+const wsName = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
+const saveWss = () => store.set('chatWss', S.wss);
+function wsAddFolder(p) {
+  if (!p || S.wss.includes(p)) return false;
+  S.wss.push(p);
+  saveWss();
+  return true;
+}
+function wsRemoveFolder(p) {
+  S.wss = S.wss.filter((x) => x !== p);
+  saveWss();
+  S.chats.forEach((c) => { if (c.ws === p) c.ws = ''; }); // 里面的对话变回普通对话，文件夹本身不动
+  saveChats();
+}
+// 老版本 Agent 页的任务：自动搬进对话列表，工作文件夹转成工作区
+(function migrateAgentTasks() {
+  const tasks = store.get('agentTasks', []);
+  if (!tasks.length) return;
+  const add = tasks.filter((t) => t.ws && !S.chats.some((c) => c.id === t.id));
+  add.forEach((t) => wsAddFolder(t.ws));
+  S.chats = [...add.map((t) => ({ id: t.id, title: t.title || '新对话', ws: t.ws, messages: t.messages || [], todos: t.todos || [], changed: t.changed || [] })), ...S.chats];
+  store.set('agentTasks', []);
+  saveChats();
+})();
+
 const ICO_COLLAPSE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 10l-2 2 2 2"/></svg>';
 const ICO_EXPAND = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M13 10l2 2-2 2"/></svg>';
 const ICO_PLUS = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-const ICO_CHECK = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></svg>';
+const ICO_CHECK = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></svg>';
+const ICO_FOLDER = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:0 0 auto"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+const ICO_FOLDER_PLUS = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6M9 14h6"/></svg>';
 
 // 对话页左栏：可以收起成一条窄边（只留展开和新对话按钮）
 function chatListWrap() {
@@ -58,7 +89,7 @@ function chatListHtml() {
   const filter = `<select class="chat-filter" id="chatFilter" data-noi18n aria-label="${esc(tr('筛选对话'))}" title="${esc(tr('筛选对话'))}">${opt('', tr('全部'))}${opt('star', '★ ' + tr('收藏'))}${cats.map((x) => opt('cat:' + x, tr('分类') + ' · ' + x)).join('')}${tags.map((x) => opt('tag:' + x, '#' + x)).join('')}</select>`;
   const sel = S.chatSel;
   const shown = S.chats.filter(chatMatches);
-  return `<div class="chat-head"><button class="btn new-chat" data-act="newChat">+ 新对话</button><button class="icon-btn" data-act="toggleChatList" title="收起对话列表" aria-label="收起对话列表">${ICO_COLLAPSE}</button></div>
+  return `<div class="chat-head"><button class="btn new-chat" data-act="newChat">+ 新对话</button><button class="icon-btn" data-act="wsAdd" title="添加工作区文件夹" aria-label="添加工作区文件夹">${ICO_FOLDER_PLUS}</button><button class="icon-btn" data-act="toggleChatList" title="收起对话列表" aria-label="收起对话列表">${ICO_COLLAPSE}</button></div>
     <div class="chat-find"><input id="chatSearch" placeholder="搜索对话" value="${esc(S.chatQ)}" aria-label="搜索对话">${filter}</div>
     ${sel
       ? `<div class="chat-batch"><div class="cb-row"><label class="ck"><input type="checkbox" data-change="chatSelAll" ${shown.length && shown.every((c) => sel.has(c.id)) ? 'checked' : ''}> 全选</label><span class="muted">已选 ${sel.size}</span></div>
@@ -68,16 +99,28 @@ function chatListHtml() {
 }
 function chatItemsHtml() {
   const list = S.chats.filter(chatMatches);
-  if (!list.length) return `<div class="muted" style="font-size:12.5px;padding:8px 4px">${S.chatQ || S.chatFilter ? '没有符合条件的对话' : ''}</div>`;
-  return list
-    .map(
-      (x) => S.chatSel
-        ? `<label class="ci sel ${S.chatSel.has(x.id) ? 'on' : ''}"><input type="checkbox" data-change="chatSelOne" data-id="${x.id}" ${S.chatSel.has(x.id) ? 'checked' : ''}><span>${esc(x.title === '新对话' ? tr('新对话') : x.title)}</span></label>`
-        : `<div class="ci ${x.id === S.chatId ? 'on' : ''}" data-act="openChat" data-id="${x.id}" role="button" tabindex="0">
+  const searching = !!(S.chatQ || S.chatFilter);
+  if (!list.length && !S.wss.length) return `<div class="muted" style="font-size:12.5px;padding:8px 4px">${searching ? '没有符合条件的对话' : ''}</div>`;
+  const one = (x) => S.chatSel
+    ? `<label class="ci sel ${S.chatSel.has(x.id) ? 'on' : ''}"><input type="checkbox" data-change="chatSelOne" data-id="${x.id}" ${S.chatSel.has(x.id) ? 'checked' : ''}><span>${esc(x.title === '新对话' ? tr('新对话') : x.title)}</span></label>`
+    : `<div class="ci ${x.id === S.chatId ? 'on' : ''}" data-act="openChat" data-id="${x.id}" role="button" tabindex="0">
       ${x.star ? '<i class="ci-star" aria-label="已收藏">★</i>' : ''}<span>${esc(x.title === '新对话' ? tr('新对话') : x.title)}${x.cat ? `<small class="ci-cat">${esc(x.cat)}</small>` : ''}</span>
-      <button class="x" data-act="chatMenu" data-id="${x.id}" aria-label="对话设置" title="改名、收藏、分类、标签、导出、删除">⋯</button></div>`,
-    )
+      <button class="x" data-act="chatMenu" data-id="${x.id}" aria-label="对话设置" title="改名、收藏、分类、标签、转化为工作、导出、删除">⋯</button></div>`;
+  const groups = S.wss
+    .map((p) => {
+      const chats = list.filter((c) => c.ws === p);
+      const open = !S.wsCollapsed.has(p);
+      return `<div class="ws-group">
+      <div class="ws-head ${open ? 'open' : ''}" data-act="wsToggle" data-p="${esc(p)}" role="button" tabindex="0" title="${esc(p)}">
+        <span class="ws-arrow" aria-hidden="true">▸</span>${ICO_FOLDER}<b>${esc(wsName(p))}</b><span class="ws-n">${chats.length}</span>
+        <button class="ws-add" data-act="wsNewChat" data-p="${esc(p)}" title="在这个工作区里新建对话" aria-label="新建对话">＋</button>
+        <button class="ws-add" data-act="wsMenu" data-p="${esc(p)}" title="工作区设置" aria-label="工作区设置" style="font-size:13px">⋯</button>
+      </div>${open && chats.length ? `<div class="ws-chats">${chats.map(one).join('')}</div>` : ''}
+    </div>`;
+    })
     .join('');
+  const loose = list.filter((c) => !c.ws).map(one).join('');
+  return `${groups}${loose ? `${S.wss.length ? '<div class="ws-head plain"><b>普通对话</b></div>' : ''}${loose}` : searching ? '<div class="muted" style="font-size:12.5px;padding:8px 4px">没有符合条件的对话</div>' : ''}`;
 }
 
 // 每条消息下面的操作
@@ -142,8 +185,15 @@ function chatMenuHtml(m) {
   const c = S.chats.find((x) => x.id === m.chatId);
   if (!c) return '';
   const f = 'class="field" style="margin:0 0 14px"';
+  const wsOpts = S.wss.map((p) => `<option value="${esc(p)}" ${c.ws === p ? 'selected' : ''}>${esc(wsName(p))}</option>`).join('');
   return `<h2>管理对话</h2>
     <div ${f}><label for="cmTitle">标题</label><input class="input" id="cmTitle" value="${esc(c.title)}"></div>
+    <div ${f}><label for="cmWs">工作区</label>
+      <div class="row" style="gap:8px">
+        <select class="input" id="cmWs"><option value="">（不属于任何工作区）</option>${wsOpts}</select>
+        <button type="button" class="btn" data-act="chatWsPick" style="flex:0 0 auto">选择文件夹…</button>
+      </div>
+      <div class="help" style="margin-top:5px">转化为工作后，这个对话归到左侧对应的文件夹下，模型可以读写里面的文件、执行命令（会先问你）</div></div>
     <div ${f}><label for="cmCat">分类</label><input class="input" id="cmCat" list="cmCats" value="${esc(c.cat || '')}" placeholder="例如：工作、学习、写作（留空 = 不分类）"><datalist id="cmCats">${chatCats().map((x) => `<option value="${esc(x)}">`).join('')}</datalist></div>
     <div ${f}><label for="cmTags">标签</label><input class="input" id="cmTags" value="${esc((c.tags || []).join('，'))}" placeholder="多个标签用逗号隔开，例如：Python，周报"></div>
     <label class="ck" style="display:flex;align-items:center;gap:8px;margin:0 0 16px"><input type="checkbox" id="cmStar" ${c.star ? 'checked' : ''}> ★ 收藏这个对话</label>
@@ -155,6 +205,19 @@ function chatMenuHtml(m) {
     <div class="between" style="margin-top:6px">
       <button class="btn sm danger" data-act="chatMenuDel">删除对话</button>
       <div class="row" style="gap:8px"><button class="btn" data-act="closeModal">取消</button><button class="btn primary" data-act="chatMenuSave">保存</button></div>
+    </div>`;
+}
+
+// 工作区设置弹窗（左侧文件夹上的 ⋯）
+function wsMenuHtml(m) {
+  const p = m.p;
+  const n = S.chats.filter((c) => c.ws === p).length;
+  return `<h2>工作区</h2>
+    <p class="mono" style="word-break:break-all;font-size:12.5px;margin:6px 0">${esc(p)}</p>
+    <p class="muted" style="font-size:12.5px">${n} 个对话。移除工作区只会把里面的对话变回普通对话，文件夹本身不受影响。</p>
+    <div class="between" style="margin-top:14px">
+      <button class="btn sm danger" data-act="wsRemove" data-p="${esc(p)}">移除工作区</button>
+      <div class="row" style="gap:8px"><button class="btn" data-act="wsOpen" data-p="${esc(p)}">打开文件夹</button><button class="btn" data-act="closeModal">关闭</button></div>
     </div>`;
 }
 
@@ -194,10 +257,60 @@ Object.assign(actions, {
     const c = S.chats.find((x) => x.id === S.modal?.chatId);
     if (!c) return closeModal();
     c.title = $('#cmTitle').value.trim().slice(0, 60) || c.title;
+    c.ws = $('#cmWs').value || '';
     c.cat = $('#cmCat').value.trim().slice(0, 20);
     c.tags = [...new Set($('#cmTags').value.split(/[,，、\s]+/).map((x) => x.trim().replace(/^#/, '')).filter(Boolean))].slice(0, 10);
     c.star = $('#cmStar').checked;
     saveChats();
+    closeModal();
+    render();
+  },
+  // 转化为工作：选一个文件夹，这个对话就归到它下面
+  chatWsPick: async () => {
+    const p = await call('agent_pick_folder');
+    if (!p) return;
+    wsAddFolder(p);
+    const c = S.chats.find((x) => x.id === S.modal?.chatId);
+    if (c) {
+      c.ws = p;
+      saveChats();
+    }
+    closeModal();
+    toast(`已转化为工作：这个对话归到了「${wsName(p)}」`);
+    render();
+  },
+  wsToggle: (d, el, ev) => {
+    ev.stopPropagation();
+    if (S.wsCollapsed.has(d.p)) S.wsCollapsed.delete(d.p);
+    else S.wsCollapsed.add(d.p);
+    store.set('wsCollapsed', [...S.wsCollapsed]);
+    const box = $('#chatItems');
+    if (box) box.innerHTML = chatItemsHtml();
+  },
+  wsNewChat: (d, el, ev) => {
+    ev.stopPropagation();
+    newChat(d.p);
+    render();
+    $('#msgInput')?.focus();
+  },
+  wsAdd: async () => {
+    const p = await call('agent_pick_folder');
+    if (!p) return;
+    if (wsAddFolder(p)) toast(`已添加工作区「${wsName(p)}」，点文件夹上的 ＋ 在里面新建对话`);
+    render();
+  },
+  wsMenu: (d) => {
+    S.modal = { step: 'custom', html: wsMenuHtml, p: d.p };
+    renderModal();
+  },
+  wsOpen: (d, el, ev) => {
+    ev?.stopPropagation();
+    if (S.modal) closeModal();
+    call('open_path', { path: d.p });
+  },
+  wsRemove: (d) => {
+    if (!confirm(`移除工作区「${wsName(d.p)}」？里面的对话会变回普通对话，文件夹本身不会删除。`)) return;
+    wsRemoveFolder(d.p);
     closeModal();
     render();
   },

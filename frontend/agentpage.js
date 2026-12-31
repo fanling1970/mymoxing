@@ -1,20 +1,14 @@
-// mymoxing —— Agent：在选定的工作文件夹里执行长任务（建文件 / 写代码 / 改代码 / 跑命令 / 查资料）
+// mymoxing —— 工作区工具与任务循环：对话页里「工作区对话」用这套工具（Strata 风格工具集）
 // 工作文件夹里的读写自动执行；执行命令、删除、动工作文件夹以外的文件先问用户
 'use strict';
 
 const AGENT_MAX_ROUNDS = 150; // 一次最多调用多少轮工具，到了先停下等用户说「继续」
 
 S.ag = {
-  tasks: store.get('agentTasks', []),
-  id: null,
-  ws: store.get('agentWs', ''),
-  running: null, // 正在跑的任务 id
-  abort: null,
   tree: '',
   treeWs: '',
   tplCat: '日常办公',
 };
-S.ag.tasks.forEach((t) => t.messages.forEach((m) => { if (m.role === 'assistant') m.done = true; }));
 
 // ------------------------------------------------------------------ 模板
 // 点一个模板就把它填进输入框，用户改掉【】里的内容再发送
@@ -56,23 +50,6 @@ function agTplHtml() {
       .map((t) => `<button type="button" class="ag-tpl-card" data-act="agentTpl" data-i="${t.i}"><b>${esc(t.title)}</b><span>${esc(t.text)}</span></button>`)
       .join('')}</div>
   </div>`;
-}
-
-function curTask() {
-  return S.ag.tasks.find((t) => t.id === S.ag.id);
-}
-function saveTasks() {
-  const slim = S.ag.tasks.slice(0, 60).map(({ allow, ...t }) => ({
-    ...t,
-    messages: t.messages.map((m) =>
-      m.steps
-        ? { ...m, steps: m.steps.map((s) => ({ ...s, result: (s.result || '').slice(0, 1500) })) }
-        : m.attachments
-          ? { ...m, attachments: m.attachments.map((a) => (a.kind === 'image' ? { ...a, data: '' } : { ...a, data: (a.data || '').slice(0, 30000) })) }
-          : m,
-    ),
-  }));
-  store.set('agentTasks', slim);
 }
 
 // ------------------------------------------------------------------ 工具定义
@@ -151,7 +128,7 @@ const WRITE_TOOLS = ['write_file', 'edit_file', 'make_dir', 'delete_path'];
 
 function agentSystem(t) {
   return [
-    `你是 mymoxing Agent，在用户的 ${OS_NAME} 电脑上替用户完成任务。`,
+    `你是 mymoxing，在用户的 ${OS_NAME} 电脑上。这个对话绑定了工作文件夹，你要替用户完成任务。`,
     `工作文件夹：${t.ws}（所有相对路径都相对它）。现在是 ${new Date().toLocaleString('zh-CN', { hour12: false })}。`,
     '工作方式：',
     '1. 任务有 3 步以上时，先用 update_plan 列出计划；每开始、完成一步都更新计划状态。',
@@ -213,16 +190,16 @@ async function agentPermit(t, name, a, resolved) {
   let lang = 'text';
   if (name === 'run_command') {
     group = 'run_command';
-    title = 'Agent 想执行一条命令';
+    title = '模型想执行一条命令';
     detail = a.command;
     lang = 'powershell';
   } else if (name === 'delete_path') {
     group = 'delete';
-    title = 'Agent 想删除';
+    title = '模型想删除';
     detail = resolved.path;
   } else if (PATH_TOOLS.includes(name) && !resolved.inside) {
     group = WRITE_TOOLS.includes(name) ? 'outside_write' : 'outside_read';
-    title = WRITE_TOOLS.includes(name) ? 'Agent 想修改工作文件夹以外的文件' : 'Agent 想读取工作文件夹以外的文件';
+    title = WRITE_TOOLS.includes(name) ? '模型想修改工作文件夹以外的文件' : '模型想读取工作文件夹以外的文件';
     detail = resolved.path + (name === 'write_file' ? `\n\n${String(a.content ?? '').slice(0, 1200)}` : '');
   } else return true;
   if (t.allow[group]) return true;
@@ -309,18 +286,18 @@ function agentUserContent(m, recent) {
   return c;
 }
 
-async function runAgent(t) {
+// 任务循环：工作区对话走这里（streamReply 分流过来）。c 是对话对象，字段和任务一致
+async function runAgent(c) {
   const ai = { role: 'assistant', content: '', reasoning: '', steps: [], done: false, t0: Date.now(), live: { label: '正在启动…' } };
-  t.messages.push(ai);
-  const mi = t.messages.length - 1;
+  c.messages.push(ai);
+  const mi = c.messages.length - 1;
   const abort = new AbortController();
-  S.ag.running = t.id;
-  S.ag.abort = abort;
-  t.status = 'running';
+  S.streaming = true;
+  S.abort = abort;
   render();
   agentScroll();
-  const convo = [{ role: 'system', content: agentSystem(t) }, ...taskHistory(t, mi)];
-  const tools = agentSchemas();
+  const convo = [{ role: 'system', content: agentSystem(c) }, ...taskHistory(c, mi)];
+  const tools = S.useTools ? agentSchemas() : [];
   const t0 = performance.now();
   const meter = {
     first: 0, tokens: 0, timings: null,
@@ -336,9 +313,11 @@ async function runAgent(t) {
       }
     },
   };
-  const update = (i) => { if (S.page === 'agent' && S.ag.id === t.id) updateStreamingMessage(i); };
-  const refreshSide = () => { if (S.page === 'agent' && S.ag.id === t.id) { const el = document.getElementById('agSide'); if (el) el.innerHTML = agentSideHtml(t); } };
+  const onChat = () => S.page === 'chat' && S.chatId === c.id;
+  const update = (i) => { if (onChat()) updateStreamingMessage(i); };
+  const refreshSide = () => { if (onChat()) { const el = document.getElementById('agSide'); if (el) el.innerHTML = agentSideHtml(c); } };
   let rounds = 0;
+  let finished = false;
   // 实时状态：模型在想、在写哪个文件（显示已生成多少）、在执行哪一步；每秒刷新一次用时
   const live = (x) => {
     const c = x.call;
@@ -365,15 +344,15 @@ async function runAgent(t) {
         ai.content += `\n\n> 已经连续执行了 ${AGENT_MAX_ROUNDS} 步，先停在这里。需要的话发「继续」。`;
         break;
       }
-      const ids = r.calls.map((c, i) => c.id || `call_${rounds}_${i}`);
-      convo.push({ role: 'assistant', content: r.text || '', tool_calls: r.calls.map((c, i) => ({ id: ids[i], type: 'function', function: { name: c.name, arguments: c.args || '{}' } })) });
+      const ids = r.calls.map((call, i) => call.id || `call_${rounds}_${i}`);
+      convo.push({ role: 'assistant', content: r.text || '', tool_calls: r.calls.map((call, i) => ({ id: ids[i], type: 'function', function: { name: call.name, arguments: call.args || '{}' } })) });
       for (let i = 0; i < r.calls.length; i++) {
         if (abort.signal.aborted) throw new DOMException('aborted', 'AbortError');
-        const c = r.calls[i];
+        const call = r.calls[i];
         let a = {};
         let bad = '';
-        try { a = c.args ? JSON.parse(c.args) : {}; } catch { bad = '参数不是合法的 JSON（内容太长时请分几次写，或者用 edit_file 分段修改）'; }
-        const step = { name: c.name, label: agentStepLabel(c.name, a), status: 'running', result: '' };
+        try { a = call.args ? JSON.parse(call.args) : {}; } catch { bad = '参数不是合法的 JSON（内容太长时请分几次写，或者用 edit_file 分段修改）'; }
+        const step = { name: call.name, label: agentStepLabel(call.name, a), status: 'running', result: '' };
         ai.steps.push(step);
         ai.live = { label: `正在${step.label}…` };
         update(mi);
@@ -383,7 +362,7 @@ async function runAgent(t) {
           step.status = 'error';
         } else {
           try {
-            const res = await agentExec(t, c.name, a);
+            const res = await agentExec(c, call.name, a);
             if (res && res.denied) {
               out = res.text;
               step.status = 'denied';
@@ -402,14 +381,12 @@ async function runAgent(t) {
         refreshSide();
       }
     }
-    t.status = 'done';
+    finished = true;
   } catch (e) {
-    t.status = 'stopped';
     if (e.name === 'AbortError') {
       ai.steps.forEach((s) => { if (s.status === 'running') s.status = 'denied'; });
       ai.content += '\n\n> 已停止。';
     } else {
-      t.status = 'error';
       ai.content += `\n\n> 出错了：${e.message || e}`;
     }
   } finally {
@@ -420,87 +397,18 @@ async function runAgent(t) {
     delete ai.liveTokens;
     ai.stats = `${fmtSecs(secs)} · ${ai.steps.length} 步${meter.tokens ? ` · ${meter.tokens} tokens` : ''} · ${esc(srcName())}`;
     ai.done = true;
-    S.ag.running = null;
-    S.ag.abort = null;
+    S.streaming = false;
+    S.abort = null;
     S.ag.tree = '';
-    saveTasks();
-    if (S.page === 'agent') render();
-    else toast(`Agent 任务「${t.title}」${t.status === 'done' ? '完成了' : '已停止'}`, 4000);
+    saveChats();
+    if (onChat()) render();
+    else toast(`「${c.title}」${finished ? '做完了' : '已停止'}`, 4000);
     agentScroll();
   }
 }
 function agentScroll() {
   const box = $('#msgs');
-  if (box && S.page === 'agent') box.scrollTop = box.scrollHeight;
-}
-
-async function agentSend() {
-  if (S.ag.running) {
-    S.ag.abort?.abort();
-    return;
-  }
-  const ta = $('#msgInput');
-  const text = ta.value.trim();
-  if (!text && !S.pending.length) return;
-  if (!S.ag.ws) return toast('先选一个工作文件夹');
-  if (!srcReady()) {
-    if (usingApi()) return toast('这个 API 还没填 Key，请到「设置 → 第三方 API」里填写');
-    if (S.server.running) return toast('模型还在加载，稍等一下');
-    if (S.pausedChat) {
-      if (!(await resumePausedChat())) return;
-      go('agent');
-    } else return toast('先在「运行」页启动一个模型，或者在顶部切换到第三方 API');
-  }
-  if (S.pending.some((a) => a.kind === 'image') && !usingApi() && !(await serverVision())) {
-    showVisionHelp();
-    return;
-  }
-  let t = curTask();
-  if (!t || t.ws !== S.ag.ws) {
-    t = { id: Date.now().toString(36), title: (text || S.pending[0]?.name || '新任务').slice(0, 30), ws: S.ag.ws, messages: [], todos: [], changed: [], status: '', created: Date.now() };
-    S.ag.tasks.unshift(t);
-    S.ag.id = t.id;
-  }
-  const att = S.pending.splice(0);
-  t.messages.push(att.length ? { role: 'user', content: text, attachments: att } : { role: 'user', content: text });
-  ta.value = '';
-  renderPending();
-  saveTasks();
-  await runAgent(t);
-}
-
-// ------------------------------------------------------------------ 页面
-function pageAgent() {
-  const t = curTask();
-  const ws = t ? t.ws : S.ag.ws;
-  const running = !!S.ag.running;
-  const list = S.ag.tasks
-    .map((x) => `<div class="ci ${x.id === S.ag.id ? 'on' : ''}" data-act="openTask" data-id="${x.id}" role="button" tabindex="0"><span>${x.id === S.ag.running ? '<i class="ag-live"></i>' : ''}${esc(x.title)}</span><button class="x" data-act="delTask" data-id="${x.id}" aria-label="删除任务">✕</button></div>`)
-    .join('');
-  const msgs = t && t.messages.length
-    ? t.messages.map((m, i) => (m.role === 'user' ? `${m.attachments?.length ? `<div class="m-att">${attachChips(m.attachments, false, i)}</div>` : ''}${m.content ? `<div class="m-user">${esc(m.content)}</div>` : ''}` : `<div class="m-ai" id="msg-${i}">${renderAiMessage(m, i)}</div>`)).join('')
-    : `<div class="welcome ag-welcome"><h1>交给 Agent 一个任务</h1>
-        <p>它会在工作文件夹里自己规划、建文件、写代码、运行测试，直到完成。</p>
-        ${ws ? '' : '<p><button class="btn primary" data-act="pickWs">选择工作文件夹</button></p>'}
-        ${agTplHtml()}
-        ${usingApi() ? '' : '<p class="muted ag-tip">长任务对模型要求高：本地建议用 27B 以上、支持工具调用的模型；也可以在顶部切换到 DeepSeek 等第三方 API。</p>'}</div>`;
-  const ready = srcReady();
-  return `<div class="chat-wrap ag-wrap">
-    <div class="chat-list"><button class="btn block" data-act="newTask" style="margin-bottom:10px">+ 新任务</button>${list || '<div class="muted" style="font-size:12.5px;padding:6px">还没有任务</div>'}</div>${paneSplit('ag-list', 'left')}
-    <div class="chat-main">
-      <div class="chat-top">${srcButton()}
-        <div class="ag-ws"><span class="muted">工作文件夹</span>${ws ? `<button class="btn sm mono ag-path" data-act="openWs" title="在资源管理器里打开">${esc(ws)}</button>` : ''}${t && t.messages.length ? '' : `<button class="btn sm" data-act="pickWs">${ws ? '更换' : '选择…'}</button>`}</div></div>
-      <div class="msgs" id="msgs"><div class="msgs-in">${msgs}</div></div>
-      <div class="composer-wrap">
-        <form class="composer" data-submit="agentSend">
-          <div class="pending ${S.pending?.length ? '' : 'hidden'}" id="pendingBox">${attachChips(S.pending, true)}</div>
-          <label class="sr" for="msgInput">描述任务</label>
-          <textarea id="msgInput" rows="2" placeholder="${!ws ? '先选一个工作文件夹' : ready ? '描述要做的事，越具体越好（Enter 发送，Shift+Enter 换行）' : usingApi() ? 'API 还没填 Key' : '先在「运行」页启动模型，或在顶部切换到第三方 API'}"></textarea>
-          <div class="cfoot"><div class="cbar"><button type="button" class="cbtn" data-act="attach" title="上传图片、文件或文档（也可以拖进窗口、粘贴截图）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6L15 7"/></svg>附件</button><select class="ag-perm ${agPerm()}" data-change="agPerm" aria-label="Agent 权限" title="${esc(AG_PERMS[agPerm()].note)}">${Object.entries(AG_PERMS).map(([k, v]) => `<option value="${k}" ${agPerm() === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select><span class="muted ag-note" style="font-size:12px">${AG_PERMS[agPerm()].note}</span></div><button class="send" type="submit" aria-label="${running && S.ag.running === t?.id ? '停止' : '发送'}">${running && S.ag.running === t?.id ? '■' : '↑'}</button></div></form>
-      </div>
-    </div>
-    ${paneSplit('ag-side', 'right')}<aside class="ag-side" id="agSide">${agentSideHtml(t)}</aside>
-  </div>`;
+  if (box && S.page === 'chat') box.scrollTop = box.scrollHeight;
 }
 
 function agentSideHtml(t) {
@@ -508,14 +416,14 @@ function agentSideHtml(t) {
   const icon = { done: '✓', in_progress: '<span class="qp-spin" aria-hidden="true"></span>', pending: '○' };
   const plan = todos.length
     ? `<ol class="ag-plan">${todos.map((x) => `<li class="${x.status}"><span class="ic">${icon[x.status] || '○'}</span><span class="tx">${esc(x.text)}</span></li>`).join('')}</ol>`
-    : '<div class="muted ag-empty">Agent 开始干活后，计划会显示在这里</div>';
+    : '<div class="muted ag-empty">模型开始干活后，计划会显示在这里</div>';
   const ch = t?.changed || [];
   const base = (t?.ws || '').replace(/[\\/]+$/, '');
   const relp = (p) => (base && p.toLowerCase().startsWith(base.toLowerCase()) ? p.slice(base.length + 1) || '.' : p);
   const files = ch.length
     ? `<ul class="ag-files">${ch.slice(0, 80).map((x) => `<li><span class="op op-${x.op === '删除' ? 'del' : x.op === '修改' ? 'mod' : 'new'}">${x.op}</span>${x.op === '删除' ? `<span class="mono">${esc(relp(x.path))}</span>` : `<a href="#" class="mono" data-act="openAgentPath" data-path="${esc(x.path)}" title="${esc(x.path)}">${esc(relp(x.path))}</a>`}</li>`).join('')}</ul>`
     : '<div class="muted ag-empty">还没有改动</div>';
-  const ws = t ? t.ws : S.ag.ws;
+  const ws = t?.ws || '';
   if (ws && S.ag.treeWs !== ws) {
     S.ag.treeWs = ws;
     S.ag.tree = '';
@@ -530,7 +438,7 @@ async function loadTree(ws) {
   treeLoading = true;
   try {
     const t = await invoke('agent_tool', { ws, name: 'list_files', args: { path: '.', depth: 2 } });
-    S.ag.tree = t.split('\n').slice(1).join('\n') || '（空文件夹）';
+    S.ag.tree = String(t || '').split('\n').slice(1).join('\n') || '（空文件夹）';
   } catch (e) {
     S.ag.tree = String(e);
   }
@@ -540,43 +448,10 @@ async function loadTree(ws) {
 }
 
 Object.assign(actions, {
-  pickWs: async () => {
-    const p = await call('agent_pick_folder');
-    if (!p) return;
-    S.ag.ws = p;
-    store.set('agentWs', p);
-    const t = curTask();
-    if (t && !t.messages.length) t.ws = p;
-    else if (t && t.ws !== p) S.ag.id = null;
-    S.ag.tree = '';
-    render();
-    $('#msgInput')?.focus();
-  },
-  openWs: () => call('open_path', { path: curTask()?.ws || S.ag.ws }),
+  openWsPath: (d) => call('open_path', { path: d.path }),
   openAgentPath: (d) => call('open_path', { path: d.path }),
   refreshTree: () => {
     S.ag.tree = '';
-    render();
-  },
-  newTask: () => {
-    S.ag.id = null;
-    render();
-    $('#msgInput')?.focus();
-  },
-  openTask: (d) => {
-    S.ag.id = d.id;
-    const t = curTask();
-    if (t) S.ag.ws = t.ws;
-    S.ag.tree = '';
-    render();
-    agentScroll();
-  },
-  delTask: (d, el, ev) => {
-    ev.stopPropagation();
-    if (S.ag.running === d.id) return toast('任务还在运行，先停止');
-    S.ag.tasks = S.ag.tasks.filter((t) => t.id !== d.id);
-    if (S.ag.id === d.id) S.ag.id = null;
-    saveTasks();
     render();
   },
   // 点模板：整段填进输入框，聚焦好改【】里的部分
@@ -595,30 +470,11 @@ Object.assign(actions, {
   },
 });
 
-document.addEventListener('submit', (ev) => {
-  if (ev.target.closest('[data-submit]')?.dataset.submit === 'agentSend') {
-    ev.preventDefault();
-    agentSend();
-  }
-});
-// Enter 发送（对话页的 Enter 由 app.js 处理，这里只管 Agent 页）
-document.addEventListener(
-  'keydown',
-  (ev) => {
-    if (S.page === 'agent' && ev.target.id === 'msgInput' && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      agentSend();
-    }
-  },
-  true,
-);
-
-// 输入框左下角：切换 Agent 权限（全局记住；完全权限要确认一次）
+// 输入框左下角：切换工作区权限（全局记住；完全权限要确认一次）
 Object.assign(changeHandlers, {
   agPerm: (el) => {
     const v = el.value;
-    if (v === 'full' && !confirm(tr('切换到「完全权限」？Agent 将可以读写电脑上的任何文件、直接执行命令和删除，不再逐条询问。只在你信任这个任务时使用。'))) {
+    if (v === 'full' && !confirm(tr('切换到「完全权限」？模型将可以读写电脑上的任何文件、直接执行命令和删除，不再逐条询问。只在你信任这个任务时使用。'))) {
       el.value = agPerm();
       return;
     }

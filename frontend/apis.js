@@ -14,11 +14,11 @@ const API_PRESETS = [
 ];
 
 S.apis = [];
-S.src = store.get('modelSrc', { type: 'local' }); // { type: 'local' } 或 { type: 'api', id, model }
+S.src = store.get('modelSrc', { type: 'local' }) || { type: 'local' }; // { type: 'local' } 或 { type: 'api', id, model }
 S.srcMenu = false;
 
 async function loadApis() {
-  try { S.apis = await invoke('api_list'); } catch { S.apis = []; }
+  try { S.apis = (await invoke('api_list')) || []; } catch { S.apis = []; }
   if (S.src.type === 'api' && !apiOf(S.src.id)) setSrc({ type: 'local' });
 }
 const apiOf = (id) => S.apis.find((a) => a.id === id);
