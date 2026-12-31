@@ -621,6 +621,24 @@ async function streamOnce(convo, tools, ai, mi, meter, opt = {}) {
   return { text, calls: calls.filter(Boolean).filter((c) => c.name), finish };
 }
 
+// 上一次回复的性能数据：对话页右上角的 tok/s 徽标和性能详情面板用
+function recordPerf(ai, meter, t0) {
+  const secs = (performance.now() - (meter.first || t0)) / 1000;
+  const tm = meter.timings || {};
+  const tps = tm.predicted_per_second || (meter.tokens > 1 && secs > 0 ? meter.tokens / secs : 0);
+  const promptN = tm.prompt_n || tm.n_prompt || 0;
+  const promptTps = tm.prompt_per_second || (tm.prompt_ms ? promptN / (tm.prompt_ms / 1000) : 0);
+  S.run.lastPerf = {
+    tps, secs,
+    tokens: tm.predicted_n || meter.tokens,
+    prompt_n: promptN, prompt_tps: promptTps,
+    ctx: S.run.actual?.ctx || S.run.ctx || 0,
+    model: srcName(),
+    samples: (meter.samples || []).slice(-200),
+  };
+  if (tps) S.run.lastTps = tps;
+}
+
 async function streamReply(c) {
   // 工作区对话：用 Agent 的工具集（读写工作区文件、执行命令等）跑任务循环
   if (c.ws) {
@@ -645,7 +663,7 @@ async function streamReply(c) {
   const convo = [...(sys ? [sys] : []), ...buildHistory(c, mi)];
   const t0 = performance.now();
   const meter = {
-    first: 0, tokens: 0, timings: null,
+    first: 0, tokens: 0, timings: null, samples: [],
     tick() {
       this.tokens++;
       const now = performance.now();
@@ -655,6 +673,8 @@ async function streamReply(c) {
         this.shown = now;
         ai.liveTps = (this.tokens - 1) / ((now - this.first) / 1000);
         ai.liveTokens = this.tokens;
+        // 速度采样：性能面板画曲线用
+        if (this.samples.length < 400) this.samples.push({ t: +((now - this.first) / 1000).toFixed(1), n: this.tokens });
       }
     },
   };
@@ -737,14 +757,11 @@ async function streamReply(c) {
       ai.steps.forEach((s) => { if (s.status === 'running') s.status = 'denied'; });
     }
   } finally {
-    const secs = (performance.now() - (meter.first || t0)) / 1000;
-    const tm = meter.timings;
-    const tps = tm?.predicted_per_second || (meter.tokens > 1 && secs > 0 ? meter.tokens / secs : 0);
-    const n = tm?.predicted_n || meter.tokens;
-    if (tps) S.run.lastTps = tps;
+    recordPerf(ai, meter, t0);
+    const p = S.run.lastPerf;
     delete ai.liveTps;
     delete ai.liveTokens;
-    ai.stats = tps ? `${n} tokens · ${secs.toFixed(1)} 秒 · ${tps.toFixed(1)} tok/s${ai.steps.length ? ` · ${ai.steps.length} 次工具调用` : ''}` : '';
+    ai.stats = p.tps ? `${p.tokens} tokens · ${p.secs.toFixed(1)} 秒 · ${p.tps.toFixed(1)} tok/s${ai.steps.length ? ` · ${ai.steps.length} 次工具调用` : ''}` : '';
     ai.done = true;
     S.streaming = false;
     S.abort = null;

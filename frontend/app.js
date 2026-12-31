@@ -72,6 +72,8 @@ const S = {
   accelModels: undefined, // Strata 专用模型清单（Hugging Face 实际文件）
   accelRun: null, // 正在启动的引擎
   accelBusy: false, // 安装 / 更新进行中
+  accelLine: '', // 进行中时最新一条引擎日志
+  accelLineAt: 0,
   accelChat: null, // 加速引擎在跑时的对话地址（后端给的含 /v1 或 /inference/v1 的完整地址）
   scanned: false, // 本机模型目录是否已自动扫描过
 };
@@ -803,6 +805,7 @@ function runStrataHtml(info, live, runningPack) {
           <div class="muted" style="font-size:12px">Strata 状态</div>
           <b style="font-size:15px">${state}</b>
           <div class="accel-ver" style="margin-top:4px"><span class="muted">${accelVer(st, pending)}</span>${accelBtn(st, 'strata')}</div>
+          ${S.accelBusy && S.accelLine ? `<div class="muted" style="font-size:12px;margin-top:6px;word-break:break-all">${esc(S.accelLine)}</div>` : ''}
         </div>
         <div style="font-size:12.5px;color:var(--text-2);line-height:1.75">关闭 mymoxing 时 Strata 会自动停止、释放显存；下次打开软件在这里点「用 Strata 运行」就行（一两分钟，不用重新下载）。想换别的引擎，在上面切换。</div>
       </section>
@@ -1132,7 +1135,60 @@ function renderAiMessage(msg, mi) {
   const live = !msg.done && msg.live
     ? `<div class="live-bar"><span class="spin" aria-hidden="true"></span><span>${esc(msg.live.label)}</span>${msg.t0 ? `<span class="live-t">${fmtSecs((Date.now() - msg.t0) / 1000)}${msg.steps?.length ? ` · ${msg.steps.filter((x) => x.name !== '_note').length} 步` : ''}</span>` : ''}</div>`
     : '';
-  return `${think}${steps}${html ? `<div class="md-body">${html}</div>` : msg.done || msg.steps?.length || live ? '' : '<span class="muted">…</span>'}${live}${meta}`;
+  // 工作区对话的最后一条回答：附上作品入口（可点击的文件名 + 打开文件夹）
+  const c0 = curChat();
+  const foot = msg.done && !msg.media && c0 && mi === c0.messages.length - 1 && typeof agDoneHtml === 'function' ? agDoneHtml(c0) : '';
+  return `${think}${steps}${html ? `<div class="md-body">${html}</div>` : msg.done || msg.steps?.length || live ? '' : '<span class="muted">…</span>'}${live}${meta}${foot}`;
+}
+// 对话页右上角的性能徽标：显示最近一次回复的生成速度，点开是性能详情
+function perfBadgeHtml() {
+  const c = curChat();
+  const last = c?.messages?.at(-1);
+  const tps = S.streaming && last?.liveTps ? last.liveTps : S.run.lastPerf?.tps;
+  return `<button class="btn sm perf-badge" id="perfBadge" data-act="openPerf" title="查看生成性能详情">${tps ? `${tps.toFixed(1)} tok/s` : '性能'}</button>`;
+}
+// 性能详情面板：解码速度、提示词读取、速度曲线、上下文占用、输入输出词数、系统负载
+function perfPanelHtml() {
+  const p = S.run.lastPerf;
+  if (!p) return '<div class="perf"><div class="perf-head"><b>性能详情</b><span style="flex:1"></span><button class="btn sm" data-act="modalBg">关闭</button></div><div class="empty">还没有生成记录。随便聊一句，回答结束后这里就能看到速度和负载。</div></div>';
+  const sys = S.perfSys;
+  const ctx = p.ctx || 0;
+  const used = (p.prompt_n || 0) + (p.tokens || 0);
+  const pct = ctx ? Math.min(100, Math.round((used / ctx) * 100)) : 0;
+  // 速度曲线：相邻采样点之间的每秒 token 数
+  const pts = [];
+  for (let i = 1; i < (p.samples || []).length; i++) {
+    const a = p.samples[i - 1], b = p.samples[i];
+    if (b.t > a.t) pts.push([b.t, (b.n - a.n) / (b.t - a.t)]);
+  }
+  let curve = '<span class="muted" style="font-size:12px">采样太少，画不出曲线</span>';
+  if (pts.length > 1) {
+    const maxT = pts.at(-1)[0];
+    const maxV = Math.max(...pts.map((x) => x[1]), 1);
+    curve = `<svg class="perf-curve" viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-label="生成速度曲线"><polyline fill="none" stroke="currentColor" stroke-width="1.5" points="${pts.map(([t, v]) => `${((t / maxT) * 300).toFixed(1)},${(58 - (v / maxV) * 52).toFixed(1)}`).join(' ')}"/></svg>`;
+  }
+  const g = sys?.gpus?.[0];
+  const row = (k, v) => `<div class="perf-row"><span class="muted">${k}</span><b>${v}</b></div>`;
+  return `<div class="perf">
+    <div class="perf-head"><b>性能详情</b><span class="muted" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.model || '')}</span><button class="btn sm" data-act="modalBg">关闭</button></div>
+    <div class="perf-grid">
+      ${row('解码速度', `${p.tps ? p.tps.toFixed(1) : '—'} tok/s`)}
+      ${row('提示词读取', p.prompt_tps ? `${p.prompt_tps.toFixed(1)} tok/s` : '—')}
+      ${row('输入词数', p.prompt_n || '—')}
+      ${row('输出词数', p.tokens || 0)}
+      ${row('上下文', ctx ? `${used} / ${ctx}（${pct}%）` : '—')}
+      ${row('本次耗时', `${(p.secs || 0).toFixed(1)} 秒`)}
+    </div>
+    <div style="margin-top:10px"><div class="muted" style="font-size:12px;margin-bottom:4px">生成速度曲线（tok/s）</div>${curve}</div>
+    <div class="perf-grid" style="margin-top:10px">
+      ${row('显卡', sys?.gpus?.length ? esc(sys.gpus.map((x) => x.name).join(' / ')) : '未检测到')}
+      ${row('GPU 占用', g?.util != null ? `${g.util}%` : '—')}
+      ${row('显存', sys && sys.vram_total ? `${fmtGB(sys.vram_used || 0)} / ${fmtGB(sys.vram_total)}` : '—')}
+      ${row('CPU 占用', sys?.cpu != null ? `${sys.cpu.toFixed(0)}%` : '—')}
+      ${row('内存', sys ? `${fmtGB(sys.ram_used || 0)} / ${fmtGB(sys.ram_total)}` : '—')}
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">生成速度来自最近一次回复的统计；系统负载是打开面板时的实时值。</div>
+  </div>`;
 }
 function previewDoc(code) {
   const t = code.text;
@@ -1237,6 +1293,7 @@ function pageChat() {
     <div class="chat-main">
       <div class="chat-top">${typeof srcButton === 'function' ? srcButton() : `<button class="btn" data-act="go" data-page="run" style="display:flex;align-items:center;gap:8px;font-weight:600">${status}</button>`}
         ${wsPath ? `<button class="btn sm mono ag-path" data-act="openWsPath" data-path="${esc(wsPath)}" title="在资源管理器里打开">📁 ${esc(wsName(wsPath))}</button>` : ''}
+        ${perfBadgeHtml()}
         <div class="info"><span>思考：${({ off: '关', default: '默认', low: '低', mid: '中', high: '高' })[S.thinkLevel] || '默认'}</span><span>本机运行 · 不联网</span></div></div>
       ${S.crash ? crashBanner() : ''}
       <div class="msgs" id="msgs"><div class="msgs-in">${msgs}</div></div>
@@ -1265,6 +1322,9 @@ function updateStreamingMessage(mi) {
     const box = $('#msgs');
     const atBottom = box ? box.scrollHeight - box.scrollTop - box.clientHeight < 120 : false;
     el.innerHTML = renderAiMessage(msg, mi);
+    // 右上角的速度徽标跟着实时走
+    const badge = document.getElementById('perfBadge');
+    if (badge && msg.liveTps) badge.textContent = `${msg.liveTps.toFixed(1)} tok/s`;
     if (box && atBottom) box.scrollTop = box.scrollHeight;
   });
 }
@@ -2165,6 +2225,11 @@ const actions = {
   modalBg: (d, el, ev) => {
     if (ev.target === el) closeModal();
   },
+  openPerf: async () => {
+    S.perfSys = await invoke('sys_monitor').catch(() => null);
+    S.modal = { step: 'custom', html: perfPanelHtml, wide: true };
+    renderModal();
+  },
   extLink: (d, el, ev) => {
     ev.preventDefault();
     call('open_url', { url: d.url });
@@ -2196,6 +2261,7 @@ const actions = {
   accelInstall: async (d) => {
     const engine = d.engine === 'magnitude' ? 'magnitude' : 'strata';
     S.accelBusy = true;
+    S.accelLine = '';
     render();
     try {
       S.accel = await call('accel_install', { engine });
@@ -2204,8 +2270,11 @@ const actions = {
       S.accelModels = undefined;
       const ok = engine === 'strata' ? S.accel?.strata?.installed : S.accel?.magnitude?.installed;
       toast(ok ? `${engine === 'strata' ? 'Strata' : 'Magnitude'} 已就绪` : `${engine === 'strata' ? 'Strata' : 'Magnitude'} 安装脚本跑完了，但没检测到命令，看运行日志`);
+    } catch (e) {
+      toast(String(e?.message || e || '安装失败'), 9000);
     } finally {
       S.accelBusy = false;
+      S.accelLine = '';
       render();
     }
   },
@@ -2486,6 +2555,16 @@ listen('download-progress', (e) => {
 listen('server-log', (e) => {
   S.logs.push(e.payload);
   if (S.logs.length > 400) S.logs.splice(0, S.logs.length - 400);
+  // 引擎安装 / 更新进行中：最新一条日志抬到状态卡上，让人知道它在干什么
+  const m = e.payload.match(/^\[(strata|magnitude)\] (.*)$/);
+  if (m && S.accelBusy) {
+    const now = Date.now();
+    if (m[2] !== S.accelLine || now - (S.accelLineAt || 0) > 400) {
+      S.accelLine = m[2];
+      S.accelLineAt = now;
+      render();
+    }
+  }
   const el = $('#logs');
   if (el) {
     el.insertAdjacentHTML('beforeend', (el.textContent ? '\n' : '') + logLine(e.payload));

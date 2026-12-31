@@ -1,4 +1,4 @@
-use super::{arg, err, files, Reply};
+﻿use super::{arg, err, files, Reply};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -11,6 +11,9 @@ use std::{
 };
 
 // Resolve symlinks before processing "..", including when only a path prefix exists.
+// 符号链接读得到就立刻解开（保证 .. 的语义正确）；读不到（路径还不存在，或系统调用
+// 被安全软件拦截返回意外错误）就跳过检查——最终存在的路径会整体 canonicalize，
+// 符号链接照样解开，containment 检查不受影响。
 fn physical(path: &Path) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -21,10 +24,10 @@ fn physical(path: &Path) -> Result<PathBuf, String> {
             Component::CurDir => {}
             _ => {
                 out.push(part.as_os_str());
-                match fs::symlink_metadata(&out) {
-                    Ok(m) if m.file_type().is_symlink() => out = out.canonicalize().map_err(err)?,
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(e)),
-                    _ => {}
+                if let Ok(m) = fs::symlink_metadata(&out) {
+                    if m.file_type().is_symlink() {
+                        out = out.canonicalize().map_err(err)?;
+                    }
                 }
             }
         }
@@ -174,12 +177,14 @@ fn shell(root: &Path, a: &Value) -> Reply {
 }
 
 pub(super) fn run(ws: &Path, name: &str, a: &Value) -> Reply {
-    let root = ws.canonicalize().map_err(err)?;
+    let root = ws
+        .canonicalize()
+        .map_err(|e| format!("无法打开工作文件夹 {}：{e}", ws.display()))?;
     if name == "run_command" {
         return shell(&root, a);
     }
     let raw = root.join(a["path"].as_str().unwrap_or("."));
-    let path = physical(&raw)?;
+    let path = physical(&raw).map_err(|e| format!("路径解析失败（{}）：{e}", raw.display()))?;
     match name {
         "list_files" | "search_files" => {
             let search = name == "search_files";
@@ -244,7 +249,8 @@ pub(super) fn run(ws: &Path, name: &str, a: &Value) -> Reply {
             if path.is_file() {
                 visit(&path, &path.metadata().map_err(err)?.file_type())?;
             } else {
-                walk(&path, depth, &mut visit, &mut 20000)?;
+                walk(&path, depth, &mut visit, &mut 20000)
+                    .map_err(|e| format!("读取文件夹 {} 失败：{e}", path.display()))?;
             }
             Ok(json!(lines.join("\n")))
         }

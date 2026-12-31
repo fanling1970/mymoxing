@@ -155,6 +155,7 @@ fn download_file(
     client: &reqwest::blocking::Client,
     url: &str,
     path: &Path,
+    app: Option<&AppHandle>,
 ) -> Result<u64, String> {
     let mut response = client
         .get(url)
@@ -162,9 +163,11 @@ fn download_file(
         .map_err(|e| e.without_url().to_string())?
         .error_for_status()
         .map_err(|e| e.without_url().to_string())?;
+    let total = response.content_length().unwrap_or(0);
     let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 262144];
     let mut done = 0u64;
+    let mut last_report = Instant::now();
     loop {
         let n = response.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -172,9 +175,45 @@ fn download_file(
         }
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
+        // 进度上报：最多每 0.5 秒一条，免得刷爆日志
+        if let Some(app) = app {
+            if last_report.elapsed() >= Duration::from_millis(500) {
+                last_report = Instant::now();
+                let pct = if total > 0 {
+                    format!("（{:.0}%）", done as f64 * 100.0 / total as f64)
+                } else {
+                    String::new()
+                };
+                emit(
+                    app,
+                    "strata",
+                    format!("下载中 {} / {}{}", fmt_bytes(done), fmt_bytes(total), pct),
+                );
+            }
+        }
     }
     file.flush().map_err(|e| e.to_string())?;
     Ok(done)
+}
+
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} {}", UNITS[0])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+// 下载 / 查版本失败时统一给人的提示：先说网络，再给镜像的出路
+fn net_err(e: String) -> String {
+    format!("网络连接有问题：{e}。检查网络后重试；也可以在 设置 → 高级设置 里填 GitHub 下载前缀（镜像站）再试。")
 }
 
 fn port_open(port: u16) -> bool {
@@ -612,7 +651,8 @@ fn strata_info(ctx: &Ctx, refresh: bool) -> Value {
 // 官方安装脚本先下载到本地、核对发行版的 SHA-256，再执行（不 irm | iex 直通）
 fn install_strata(ctx: &Ctx, app: &AppHandle) -> Reply {
     let client = http(30)?;
-    let release = github(&client, &format!("/repos/{STRATA_REPO}/releases/latest"))?;
+    let release = github(&client, &format!("/repos/{STRATA_REPO}/releases/latest"))
+        .map_err(net_err)?;
     let asset = release["assets"]
         .as_array()
         .and_then(|list| list.iter().find(|a| a["name"] == "install.ps1"))
@@ -628,7 +668,7 @@ fn install_strata(ctx: &Ctx, app: &AppHandle) -> Reply {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("strata-install.ps1");
     emit(app, "strata", "正在下载 Strata 官方安装脚本…");
-    let size = download_file(&http(300)?, &url, &file)?;
+    let size = download_file(&http(300)?, &url, &file, Some(app)).map_err(net_err)?;
     if let Some(expected) = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
         if sha256_of(&file)? != expected {
             let _ = fs::remove_file(&file);
@@ -1688,7 +1728,8 @@ fn install_mag(ctx: &Ctx, app: &AppHandle) -> Reply {
     let dir = env::temp_dir().join("mymoxing-accel");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let archive = dir.join(format!("magnitude-{version}.tar.gz"));
-    download_file(&http(900)?, &proxied(ctx, download_url), &archive)?;
+    download_file(&http(900)?, &proxied(ctx, download_url), &archive, Some(app))
+        .map_err(net_err)?;
     let size = archive.metadata().map(|m| m.len()).unwrap_or(0);
     if bytes > 0 && size != bytes {
         let _ = fs::remove_file(&archive);
