@@ -274,6 +274,10 @@ select.input { padding: 7px 10px; }
 .split { display: flex; flex-wrap: wrap; gap: 18px; align-items: stretch; }
 .split > .card { flex: 3 1 420px; min-width: 0; }
 .split > .card.side-card { flex: 2 1 280px; }
+/* 左栏有时不是 .card 而是包一叠卡片的 .stack：不给 flex 规则的话它按内容撑开，
+   窗口稍窄就把右栏挤下去堆叠了（运行页左右分栏忽有忽无就是这个原因） */
+.split > .stack { flex: 3 1 420px; min-width: 0; }
+.split > .stack > .card { flex: none; }
 .layer { border-radius: 10px; padding: 11px 14px; display: flex; flex-direction: column; gap: 6px; border: 1px solid; }
 .layer .between span:first-child { font-size: 13px; font-weight: 600; }
 .layer .note { font-size: 12px; color: var(--text-2); }
