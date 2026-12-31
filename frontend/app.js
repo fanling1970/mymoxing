@@ -1121,14 +1121,15 @@ function gpuPickHtml() {
 function perfOptsHtml() {
   const s = S.settings || {};
   const fa = s.perf_fa !== 'off';
-  const kv = s.perf_kv || 'q8_0';
-  const kvBtn = (v, label) => `<button type="button" class="${kv === v ? 'on' : ''}" role="radio" aria-checked="${kv === v}" data-act="setPerf" data-k="kv" data-v="${v}">${label}</button>`;
+  // 和官方一致：KV 缓存按模型类型固定（MoE 用 F16、稠密用 Q8），不是可选项
+  const cur = (S.local || []).find((x) => x.path === S.run.path);
+  const kv = (cur?.info?.expert_count || 0) > 0 ? 'f16' : 'q8_0';
   return `<details class="perf-opts" ${S.run.perfOpen ? 'open' : ''}>
-    <summary><span class="t">推理加速与稳定性</span><span class="s">Flash Attention ${fa ? '开' : '关'} · KV 缓存 ${{ q8_0: 'Q8', f16: 'F16', q4_0: 'Q4' }[kv]} · 投机解码 关 · 崩溃自动重启 ${s.auto_restart === false ? '关' : '开'}</span></summary>
+    <summary><span class="t">推理加速与稳定性</span><span class="s">Flash Attention ${fa ? '开' : '关'} · 投机解码 关 · KV 缓存 ${{ q8_0: 'Q8', f16: 'F16' }[kv]}（此模型固定） · 崩溃自动重启 ${s.auto_restart === false ? '关' : '开'}</span></summary>
     <div class="perf-body">
     <div class="opt"><div><div class="t">Flash Attention</div><div class="s">更快、更省显存，建议一直开着</div></div><button class="switch ${fa ? 'on' : ''}" role="switch" aria-checked="${fa}" aria-label="Flash Attention" data-act="setPerf" data-k="fa"></button></div>
-    <div class="stack" style="gap:6px"><div class="t" style="font-size:14px">KV 缓存精度</div><div class="radios" role="radiogroup" aria-label="KV 缓存精度">${kvBtn('q8_0', 'Q8（推荐）')}${kvBtn('f16', 'F16 最准')}${kvBtn('q4_0', 'Q4 最省')}</div>
-      <div class="muted" style="font-size:12px">Q8：显存占用减半，质量几乎不变；F16：最准但更占显存；Q4：显存最省，能开更长的上下文，回答质量略降${fa ? '' : '（Flash Attention 关闭时只量化 K）'}。</div></div>
+    <div class="stack" style="gap:6px"><div class="t" style="font-size:14px">KV 缓存精度</div>
+      <div class="muted" style="font-size:12px">${{ q8_0: 'Q8：显存占用减半，质量几乎不变。', f16: 'F16：最准，MoE 模型的显存主要花在专家上，KV 用 F16 质量更好。' }[kv]}此模型固定为 ${{ q8_0: 'Q8', f16: 'F16' }[kv]}，不用选。</div></div>
     <div class="opt"><div><div class="t">崩溃自动重启</div><div class="s">模型进程意外退出时自动重新启动；显卡计算出错会自动换兼容模式</div></div><button class="switch ${s.auto_restart === false ? '' : 'on'}" role="switch" aria-checked="${s.auto_restart !== false}" aria-label="崩溃自动重启" data-act="setPerf" data-k="restart"></button></div>
     ${S.run.perfDirty && S.server.running ? '<div class="row" style="gap:8px;align-items:center"><span class="muted" style="font-size:12px">重新启动模型后生效</span><button class="btn sm" data-act="restartModel">立即重启</button></div>' : ''}
     </div>

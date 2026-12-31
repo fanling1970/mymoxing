@@ -109,7 +109,8 @@ fn describe_row(row: &Value, path: &Path) -> Result<Value, String> {
 }
 fn with_plan(mut m: Value, cap: &Capacity, n: u64) -> Value {
     let max = m["info"]["ctx_max"].as_u64().unwrap_or(0);
-    let context = if n == 0 { 8192 } else { n };
+    // 自动（0）按官方的来：32768
+    let context = if n == 0 { 32768 } else { n };
     let context = if max > 0 { context.min(max) } else { context };
     m["plan"] = cap.plan(m["info"]["total_bytes"].as_u64().unwrap_or(0), context);
     m
@@ -504,6 +505,7 @@ fn preview(ctx: &Ctx, a: &Value) -> Reply {
         args,
         ngl,
         cpu_moe,
+        m["info"]["expert_count"].as_u64().unwrap_or(0) > 0,
     )?;
     let mut editable = Vec::new();
     let mut tokens = launch.iter();

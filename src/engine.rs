@@ -333,6 +333,7 @@ pub fn launch_args(
     custom_args: &str,
     ngl: Option<u64>,
     cpu_moe: Option<u64>,
+    moe: bool,
 ) -> Result<Vec<String>, String> {
     let (extra, _) = custom(custom_args)?;
     let has = |names: &[&str]| {
@@ -384,10 +385,21 @@ pub fn launch_args(
     if !has(&["--jinja"]) {
         args.push("--jinja".into());
     }
+    // KV 缓存精度，和官方同一套规则（固定、不随设置变）：MoE 模型用 f16
+    // （llama.cpp 默认值，不写）；稠密模型用 q8_0（显式写出来）
+    let kv = if level >= 1 || moe { "f16" } else { "q8_0" };
+    if kv != "f16" && !has(&["-ctk", "--cache-type-k"]) {
+        args.extend([
+            "--cache-type-k".into(),
+            kv.into(),
+            "--cache-type-v".into(),
+            kv.into(),
+        ]);
+    }
     if level >= 5 {
         args.extend(["-b".into(), "128".into(), "-ub".into(), "64".into()]);
-    } else if !has(&["-b", "--batch-size", "-ub", "--ubatch-size"]) {
-        // 和官方一致：批大小 2048
+    } else if moe && !has(&["-b", "--batch-size", "-ub", "--ubatch-size"]) {
+        // 和官方一致：批大小 2048 只给 MoE 模型加
         args.extend(["-b".into(), "2048".into(), "-ub".into(), "2048".into()]);
     }
     if let Some(devices) = cfg["gpu_devices"]
@@ -405,7 +417,6 @@ pub fn launch_args(
             ]);
         }
     }
-    args.extend(["--host".into(), host.into(), "--port".into(), port.to_string()]);
     // 加载方式：never = --no-mmap（整文件读进内存）；auto = 小模型（≤16 GB）不走映射，
     // 大模型保留默认映射，避免内存不够时启动失败；always = 始终用映射
     let no_mmap = match cfg["load_mode"].as_str().unwrap_or("auto") {
@@ -418,20 +429,7 @@ pub fn launch_args(
     if no_mmap && !has(&["--no-mmap", "--mmap"]) {
         args.push("--no-mmap".into());
     }
-    // KV 缓存精度：f16 是 llama.cpp 默认值，不写（和官方一致）；用户调成 Q8/Q4 才写
-    let kv = if level >= 1 {
-        "f16"
-    } else {
-        cfg["perf_kv"].as_str().unwrap_or("f16")
-    };
-    if kv != "f16" {
-        if !has(&["-ctk", "--cache-type-k"]) {
-            args.extend(["-ctk".into(), kv.into()]);
-        }
-        if !has(&["-ctv", "--cache-type-v"]) {
-            args.extend(["-ctv".into(), kv.into()]);
-        }
-    }
+    args.extend(["--host".into(), host.into(), "--port".into(), port.to_string()]);
     args.extend(extra);
     Ok(args)
 }
@@ -474,6 +472,7 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
             crate::hardware::total_gpu_vram(ctx),
         )
     };
+    let moe = model["info"]["expert_count"].as_u64().unwrap_or(0) > 0;
     let args = launch_args(
         &cfg,
         path,
@@ -484,6 +483,7 @@ fn start(ctx: &Ctx, app: &AppHandle, a: &Value) -> Reply {
         saved[path].as_str().unwrap_or(""),
         ngl,
         cpu_moe,
+        moe,
     )?;
     crate::media::stop();
     if level >= 3 {
@@ -659,6 +659,7 @@ mod tests {
             "--host=0.0.0.0 -m injected --mmproj bad --ctx-size 512",
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(!args
