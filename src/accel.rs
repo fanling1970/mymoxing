@@ -1051,6 +1051,12 @@ const DSV41_IQ2_XXS: &[&str] = &[
     "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00005.gguf",
 ];
 
+const NEMO_SIDE: &[&str] = &[
+    "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+    "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+];
+
 static STRATA_REPOS: &[Repo] = &[
     Repo {
         repo: "strata-engine/Qwen4-35B-A3B-Strata",
@@ -1142,6 +1148,71 @@ static STRATA_REPOS: &[Repo] = &[
                 title: "DeepSeek-V4.1-Flash · IQ2_XXS",
                 model: "GSQ-RCO-IQ2_XXS",
                 files: DSV41_IQ2_XXS,
+                vram: 24,
+            },
+        ],
+    },
+    Repo {
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        group: "Mistral 5 NemoChonk Nano",
+        side: NEMO_SIDE,
+        packs: &[
+            Pack {
+                id: "nemo-iq3_s",
+                title: "Mistral 5 NemoChonk Nano · GSQ-RCO-IQ3_S",
+                model: "Preview-GSQ-RCO-IQ3_S",
+                files: &["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf"],
+                vram: 24,
+            },
+            Pack {
+                id: "nemo-iq3_xxs",
+                title: "Mistral 5 NemoChonk Nano · GSQ-RCO-IQ3_XXS",
+                model: "Preview-GSQ-RCO-IQ3_XXS",
+                files: &["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf"],
+                vram: 16,
+            },
+            Pack {
+                id: "nemo-iq2_s",
+                title: "Mistral 5 NemoChonk Nano · GSQ-RCO-IQ2_S",
+                model: "Preview-GSQ-RCO-IQ2_S",
+                files: &["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf"],
+                vram: 16,
+            },
+            Pack {
+                id: "nemo-iq2_xs",
+                title: "Mistral 5 NemoChonk Nano · GSQ-RCO-IQ2_XS",
+                model: "Preview-GSQ-RCO-IQ2_XS",
+                files: &["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf"],
+                vram: 16,
+            },
+            Pack {
+                id: "nemo-iq2_xxs",
+                title: "Mistral 5 NemoChonk Nano · GSQ-RCO-IQ2_XXS",
+                model: "Preview-GSQ-RCO-IQ2_XXS",
+                files: &["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"],
+                vram: 12,
+            },
+        ],
+    },
+    Repo {
+        repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+        family: "nemochonk",
+        group: "Mistral 5 NemoChonk Nano",
+        side: &["NemoChonk-Nano-95B-A7B-Vision.strata"],
+        packs: &[
+            Pack {
+                id: "nemo-compact",
+                title: "Mistral 5 NemoChonk Nano · Compact",
+                model: "Compact",
+                files: &["NemoChonk-Nano-95B-A7B-Compact.strata"],
+                vram: 24,
+            },
+            Pack {
+                id: "nemo-ultra",
+                title: "Mistral 5 NemoChonk Nano · Ultra",
+                model: "Ultra",
+                files: &["NemoChonk-Nano-95B-A7B-Ultra.strata"],
                 vram: 24,
             },
         ],
@@ -1264,6 +1335,165 @@ fn complete_in(dir: &Path, files: &[Value]) -> bool {
         let local = f["local"].as_str().unwrap_or(remote);
         file_matches(dir, remote, local, f["bytes"].as_u64().unwrap_or(0))
     })
+}
+
+// ------------------------------------------------------------------ 磁盘扫描：已下载的 Strata 模型（不依赖 Hugging Face 的清单）
+// Strata 本体也是这样扫盘：按目录把主模型文件归成一组，标出缺分片 / 缺看图组件
+fn scan_main(name: &str) -> Option<(&'static str, String)> {
+    // (家族, 变体)；mmproj / dflash / mtp 是配套文件，不是主模型
+    let stem = name.rsplit('.').next().unwrap_or(name);
+    if name.starts_with("Qwen4-35B-A3B-") && (name.ends_with(".gguf") || name.ends_with(".strata")) {
+        if name.starts_with("Qwen4-35B-A3B-mmproj-") || name.starts_with("Qwen4-35B-A3B-mtp-") || name.starts_with("trunk40-") {
+            return None;
+        }
+        return Some(("qwen4-35b-a3b", stem[14..].to_string()));
+    }
+    if name.starts_with("Muse-Glimmer-1.5-30B-") && name.ends_with(".gguf") {
+        if name.starts_with("Muse-Glimmer-1.5-30B-mmproj-") || name.starts_with("Muse-Glimmer-1.5-30B-dflash-") {
+            return None;
+        }
+        return Some(("glimmer", stem[21..].to_string()));
+    }
+    if name.starts_with("DeepSeek-V4.1-Flash-1214-") && name.ends_with(".gguf") {
+        if name.starts_with("DeepSeek-V4.1-Flash-1214-mmproj-") {
+            return None;
+        }
+        return Some(("deepseek41", stem[25..].to_string()));
+    }
+    if name.starts_with("NemoChonk-Nano-95B-A7B-") && (name.ends_with(".gguf") || name.ends_with(".strata")) {
+        if name.contains("-Vision.strata") || name.starts_with("NemoChonk-Nano-95B-A7B-mtp-") {
+            return None;
+        }
+        return Some(("nemochonk", stem[23..].to_string()));
+    }
+    None
+}
+fn shard_key(name: &str) -> (String, Option<u32>, Option<u32>) {
+    // "-00001-of-00002" -> (去后缀的名字, 序号, 总数)
+    let Some(idx) = name.find("-000") else {
+        return (name.to_string(), None, None);
+    };
+    let Some(end) = name.find("-of-") else {
+        return (name.to_string(), None, None);
+    };
+    if end <= idx {
+        return (name.to_string(), None, None);
+    }
+    let n = name[idx + 1..end].parse::<u32>().ok();
+    let total = name[end + 4..].split('.').next().and_then(|s| s.parse::<u32>().ok());
+    (name[..idx].to_string(), n, total)
+}
+fn scan(ctx: &Ctx) -> Reply {
+    let mut roots: Vec<PathBuf> = vec![models_dir(ctx), strata_data_dir(ctx), ctx.root.join("strata-models")];
+    if let Some(old) = strata_recorded_dir() {
+        if !roots.contains(&old) {
+            roots.push(old);
+        }
+    }
+    // 每个目录一个条目组：目录 -> 归并键 -> 文件
+    let mut groups: Vec<(PathBuf, String, Vec<(String, u64)>)> = Vec::new();
+    let mut vision_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    fn walk(dir: &Path, depth: u32, groups: &mut Vec<(PathBuf, String, Vec<(String, u64)>)>, vision_dirs: &mut std::collections::HashSet<PathBuf>) {
+        let Ok(read) = fs::read_dir(dir) else { return };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "image" || lower == "mtp" || lower == "assets" || lower == "tensor-allocation" || lower.starts_with(".") {
+                        continue;
+                    }
+                    if depth > 0 {
+                        walk(&path, depth - 1, groups, vision_dirs);
+                    }
+                }
+                Ok(_) => {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with("mmproj-") || lower.ends_with("-vision.strata") {
+                        vision_dirs.insert(dir.to_path_buf());
+                    }
+                    let Some((family, _variant)) = scan_main(&name) else { continue };
+                    let (key, _n, _t) = shard_key(&name);
+                    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let key2 = format!("{family}\u{1}{key}");
+                    if let Some(existing) = groups.iter_mut().find(|g| g.0 == dir && g.1 == key2) {
+                        existing.2.push((name.clone(), bytes));
+                    } else {
+                        groups.push((dir.to_path_buf(), key2, vec![(name.clone(), bytes)]));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    for root in &roots {
+        walk(root, 4, &mut groups, &mut vision_dirs);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<(PathBuf, String)> = std::collections::HashSet::new();
+    for (dir, key, mut files) in groups {
+        let family = key.split('\u{1}').next().unwrap_or("");
+        let base = key.split('\u{1}').nth(1).unwrap_or("");
+        if !seen.insert((dir.clone(), key.clone())) {
+            continue;
+        }
+        files.sort();
+        let prefix = match family {
+            "qwen4-35b-a3b" => 14,
+            "glimmer" => 21,
+            "deepseek41" => 25,
+            "nemochonk" => 23,
+            _ => 0,
+        };
+        let variant = if prefix > 0 && base.len() > prefix { &base[prefix..] } else { base };
+        let label = match family {
+            "qwen4-35b-a3b" => "Qwen4-35B-A3B",
+            "glimmer" => "Muse-Glimmer 1.5 30B",
+            "deepseek41" => "DeepSeek-V4.1-Flash",
+            "nemochonk" => "Mistral 5 NemoChonk Nano",
+            _ => family,
+        };
+        let title = if variant.starts_with("UD-") {
+            format!("{label} · Unsloth · {variant}")
+        } else {
+            format!("{label} · {variant}")
+        };
+        let mut max_shard: u32 = 0;
+        let mut have: Vec<u32> = Vec::new();
+        for (name, _) in &files {
+            let (_, n, t) = shard_key(name);
+            if let Some(n) = n {
+                have.push(n);
+                max_shard = max_shard.max(t.unwrap_or(n));
+            }
+        }
+        let complete = if max_shard > 0 {
+            (1..=max_shard).all(|i| have.contains(&i))
+        } else {
+            true
+        };
+        let bytes: u64 = files.iter().map(|(_, b)| b).sum();
+        out.push(json!({
+            "id": format!("{}-{}", family, variant.to_ascii_lowercase()),
+            "family": family,
+            "model": variant,
+            "title": title,
+            "group": label,
+            "dir": dir,
+            "main_path": dir.join(&files[0].0),
+            "bytes": bytes,
+            "files": files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            "complete": complete,
+            "vision": vision_dirs.contains(&dir),
+            "installed": true,
+        }));
+    }
+    out.sort_by(|a, b| {
+        a["dir"].as_str().unwrap_or("").cmp(b["dir"].as_str().unwrap_or(""))
+            .then_with(|| a["title"].as_str().unwrap_or("").cmp(b["title"].as_str().unwrap_or("")))
+    });
+    Ok(json!(out))
 }
 
 // 只认自家下载器留下的续传文件：<名字>.<40 位版本号>.part（和它的 .etag），
@@ -1957,6 +2187,7 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Option<Reply>
         "accel_check" => Ok(status(ctx, true)),
         "accel_install" => install(ctx, app, a),
         "accel_models" => catalog(ctx, a["refresh"] == true),
+        "strata_scan" => scan(ctx),
         "accel_download" => download(ctx, app, a),
         "accel_cancel" => cancel(a),
         "accel_run" => run(ctx, app, a),
@@ -1976,6 +2207,18 @@ pub fn handle(cmd: &str, a: &Value, ctx: &Ctx, app: &AppHandle) -> Option<Reply>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_identifies_main_models_and_skips_side_files() {
+        assert_eq!(scan_main("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"), Some(("qwen4-35b-a3b", "UD-Q4_K_XL-00001-of-00002".into())));
+        assert_eq!(scan_main("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"), Some(("glimmer", "GSQ-RCO-IQ3_S".into())));
+        assert_eq!(scan_main("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf"), Some(("nemochonk", "Preview-GSQ-RCO-IQ3_XXS".into())));
+        assert_eq!(scan_main("NemoChonk-Nano-95B-A7B-Ultra.strata"), Some(("nemochonk", "Ultra".into())));
+        assert_eq!(scan_main("mmproj-Qwen4-35B-A3B-BF16.gguf"), None);
+        assert_eq!(scan_main("NemoChonk-Nano-95B-A7B-Vision.strata"), None);
+        assert_eq!(shard_key("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"), ("Qwen4-35B-A3B-UD-Q4_K_XL".into(), Some(2), Some(2)));
+        assert_eq!(shard_key("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"), ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf".into(), None, None));
+    }
 
     #[test]
     fn engine_address_always_points_at_the_openai_path() {

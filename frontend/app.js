@@ -645,6 +645,15 @@ function accelRunning(x, engine) {
     ${base ? `<code class="mono" style="font-size:12px">${esc(base)}</code>` : ''}
     <button class="btn sm" data-act="accelStop" data-engine="${engine}" style="margin-left:auto">停止</button></div>`;
 }
+// Strata 磁盘扫描（不依赖 Hugging Face）：运行页下拉和模型页「本机已有」都用它
+function loadStrataScan() {
+  if (S.strataScan !== undefined && S.strataScan !== null) return;
+  S.strataScan = null;
+  invoke('strata_scan')
+    .then((v) => { S.strataScan = Array.isArray(v) ? v : []; if (S.page === 'run' || S.page === 'models') render(); })
+    .catch(() => { S.strataScan = []; });
+}
+
 // Strata 专用模型清单按需读取（后端缓存 10 分钟）；模型页「Strata 模型」和运行页共用
 // 加载中 = null，读到 = 数组，读失败 = [] 并记 S.accelModelsErr（失败后可重试，
 // 失败不能当成「没有模型」，否则运行页会把正在运行的模型显示成「还没有可选的 Strata 模型」）
@@ -658,12 +667,21 @@ function loadAccelModels(refresh = false) {
     .catch(() => { S.accelModels = []; S.accelModelsErr = true; })
     .finally(() => { S.accelModelsLoading = false; render(); });
 }
-// 模型页「Strata 模型」：Strata 官方优化过的模型下载列表，按家族分组，可断点续传；下载完在运行页选它运行
+// 模型页「Strata 模型」：先列硬盘上已扫描到的模型（和 Strata 本体一样），再列可下载的清单
 function strataPacksPane() {
   loadAccelModels();
+  loadStrataScan();
+  const scanned = Array.isArray(S.strataScan) ? S.strataScan : [];
+  const scanRow = (x) => `<div class="item">
+      <div class="c1"><div class="row" style="gap:8px"><span class="name">${esc(x.title)}</span><span class="tag clay">${esc(x.group)}</span>${x.vision ? '<span class="tag blue">看图</span>' : ''}<span class="tag">本机已有</span></div>
+      <div class="desc">${x.complete ? `硬盘上的模型文件（${esc(x.dir)}${x.bytes ? ` · ${fmtGB(x.bytes)}` : ''}），不用重新下载` : `本机已有但不完整（${esc(x.dir)}）：部分必要文件缺失或无效，缺的分片在下面可补下载`}</div></div>
+      <div class="c4"><button class="btn soft" data-act="accelRun" data-engine="strata" data-path="${esc(x.main_path)}">用 Strata 运行</button></div>
+    </div>`;
   const packs = S.accelModels;
-  if (packs === undefined || packs === null) return '<div class="empty">正在读取 Strata 模型清单…</div>';
-  if (!packs.length) return `<div class="empty">没能读到 Strata 的模型清单，检查网络或镜像设置后重试。<div class="row" style="margin-top:8px;justify-content:center"><button class="btn sm" data-act="reloadAccelModels">重试</button></div></div>`;
+  if (packs === undefined || packs === null) {
+    return `${scanned.length ? `<div class="list">${scanned.map(scanRow).join('')}</div>` : ''}<div class="empty">正在读取 Strata 模型清单…</div>`;
+  }
+  if (!packs.length && !scanned.length) return `<div class="empty">没能读到 Strata 的模型清单，检查网络或镜像设置后重试。<div class="row" style="margin-top:8px;justify-content:center"><button class="btn sm" data-act="reloadAccelModels">重试</button></div></div>`;
   const groups = [];
   for (const p of packs) {
     let g = groups.find((x) => x.label === p.group);
@@ -694,6 +712,7 @@ function strataPacksPane() {
     </div>`;
   };
   return `<div class="muted" style="font-size:12.5px;margin-bottom:10px">Strata 官方为这些模型优化过（大 MoE 小显存也能跑）。下载走通用下载器，可断点续传、暂停；下载完到「运行」页选 Strata 引擎启动。</div>
+    ${scanned.length ? `<h3 style="font-size:14px;margin:10px 0 8px">本机已有（硬盘扫描）</h3><div class="list">${scanned.map(scanRow).join('')}</div>` : ''}
     <div class="list">${groups.map((g) => g.items.map(rowHtml).join('')).join('')}</div>
     <div class="drop" style="margin-top:14px"><div><b>已经有 .strata / .gguf 文件？</b><p>不用重新下载：Strata 直接认硬盘上的模型文件，支持家族的微调版、别人做的量化都可以，文件留在原处。在「运行」页切到 Strata 引擎后点「选择模型文件...」。</p></div><button class="btn" data-act="pickStrataFile">选择模型文件...</button></div>`;
 }
@@ -742,37 +761,37 @@ function enginePickHtml() {
     ([id, name, desc]) => `<button type="button" role="radio" aria-checked="${cur === id}" class="engine-card ${cur === id ? 'on' : ''}" data-act="enginePick" data-e="${id}"><b>${esc(name)}</b><span>${esc(desc)}</span></button>`,
   ).join('')}</div>`;
 }
-// 「准备运行」下拉框的选项：Strata 引擎列专用包 + 用户自己的 .strata 文件；另两个引擎列本机 GGUF
+// 「准备运行」下拉框的选项：Strata 引擎只列硬盘上已扫描到的模型（不依赖 Hugging Face 清单），
+// 再加用户自己的 .strata 文件；另两个引擎列本机 GGUF
 function runModelOptions(engine) {
   if (engine === 'strata') {
-    const packs = (S.accelModels || []).map(
-      (x) => `<option value="strata|${esc(x.id)}" ${S.run.path === `strata|${x.id}` ? 'selected' : ''}>${esc(x.title)}${x.installed ? ' · 已下载' : ` · 下载约 ${fmtGB(x.bytes)}`}</option>`,
+    const scanned = (S.strataScan || []).map(
+      (x) => `<option value="${esc(x.main_path)}" ${S.run.path === x.main_path ? 'selected' : ''}>${esc(x.title)}${x.bytes ? ` · ${fmtGB(x.bytes)}` : ''}${x.complete ? '' : '（不完整）'}</option>`,
     );
     const files = (S.strataFiles || []).map(
       (f) => `<option value="${esc(f.path)}" ${S.run.path === f.path ? 'selected' : ''}>${esc(f.name)}${f.bytes ? ` · ${fmtGB(f.bytes)}` : ''}</option>`,
     );
-    // 清单还没读到（或读失败）时，当前选中的 Strata 模型不在列表里：
-    // 补一个占位项，别让下拉看起来只剩一个模型、把正在运行的模型丢掉
+    // 当前选中的模型不在扫描结果里（旧的 strata| 选项 / 刚选的文件）时补占位，别把下拉清空
     const cur = String(S.run.path || '');
-    if (cur.startsWith('strata|') && !packs.some((o) => o.includes(`value="strata|${esc(cur.slice(7))}"`))) {
-      packs.push(`<option value="${esc(cur)}" selected>${esc(cur.slice(7))}（清单未读到）</option>`);
-    } else if (cur && !files.some((o) => o.includes(`value="${esc(cur)}"`))) {
-      files.push(`<option value="${esc(cur)}" selected>${esc(cur.split(/[\\/]/).pop() || cur)}（清单未读到）</option>`);
+    if (cur && !scanned.some((o) => o.includes(`value="${esc(cur)}"`) || o.includes(`value="${esc(cur)}" selected`)) && !files.some((o) => o.includes(`value="${esc(cur)}"`))) {
+      scanned.push(`<option value="${esc(cur)}" selected>${esc(cur.split(/[\\/]/).pop() || cur)}（扫描未列出）</option>`);
     }
-    return packs.concat(files).join('');
+    return scanned.concat(files).join('');
   }
   return (S.local || [])
     .filter((x) => !x.info?.is_diffusion)
     .map((x) => `<option value="${esc(x.path)}" ${x.path === S.run.path ? 'selected' : ''}>${esc(x.name)} · ${esc(x.info.file_type)} · ${fmtGB(x.info.total_bytes)}</option>`)
     .join('');
 }
-// 当前选中的 Strata 模型（专用包或自己的 .strata 文件）：左栏说明卡和运行按钮都按它来
+// 当前选中的 Strata 模型（扫描到的磁盘模型 / 专用包 / 自己的 .strata 文件）：左栏说明卡和运行按钮都按它来
 function strataSelInfo() {
   const p = String(S.run.path || '');
   if (p.startsWith('strata|')) {
     const pack = (S.accelModels || []).find((x) => x.id === p.slice(7));
     if (pack) return { isPack: true, pack, title: pack.title, bytes: pack.bytes || 0, dir: pack.dir || pack.target || '', family: pack.family, model: pack.model, vision: !!pack.vision, installed: !!pack.installed };
   }
+  const scan = (S.strataScan || []).find((x) => x.main_path === p);
+  if (scan) return { isPack: false, scan, title: scan.title, bytes: scan.bytes || 0, dir: scan.dir, family: scan.family, model: scan.model, vision: !!scan.vision, complete: scan.complete, installed: true };
   if (/\.strata$/i.test(p)) {
     const f = (S.strataFiles || []).find((x) => x.path === p);
     return { isPack: false, file: f, title: f?.name || p.split(/[\\/]/).pop().replace(/\.strata$/i, ''), bytes: f?.bytes || 0, dir: p, family: null, model: null, vision: false, installed: true };
@@ -835,7 +854,9 @@ function runStrataHtml(info, live, runningPack) {
           <button class="btn block" data-act="pickStrataFile">选择模型文件...</button>
         </div>
       </section>`
-    : S.accelModels === null
+    : S.strataScan === null
+      ? `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">正在扫描硬盘上的 Strata 模型…</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">下拉只列硬盘上已有的模型，扫完后这里会显示选中模型的说明和状态。</div></section>`
+      : S.accelModels === null
       ? `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">正在读取 Strata 模型清单…</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">清单来自 Hugging Face，第一次读取要等几秒；读到后这里会显示选中模型的说明和状态。</div></section>`
       : S.accelModelsErr
         ? `<section class="card stack" style="gap:8px"><h2 style="font-size:16px">没能读到 Strata 的模型清单</h2><div style="font-size:12.5px;color:var(--text-2);line-height:1.7">网络或镜像设置有问题时会出现这种情况；正在运行的模型不受影响，重试一下就能恢复列表。</div><div class="row" style="margin-top:4px"><button class="btn sm" data-act="reloadAccelModels">重试</button></div></section>`
@@ -971,19 +992,22 @@ function pageRun() {
   const packs = S.accelModels || [];
   // 引擎还没选过：按当前选中的模型推断（strata| / .strata => Strata，否则默认 llama.cpp）
   if (!r.engine) r.engine = isStrataPath(r.path) ? 'strata' : 'llama';
-  // 还没选模型：给当前引擎选一个能跑的（清单还在读时先不抢选，等读完再选，别把用户的选择顶掉）
+  // 还没选模型：给当前引擎选一个能跑的（优先硬盘上已扫描到的 Strata 模型）
   if (!r.path) {
     if (r.engine === 'strata') {
-      if (Array.isArray(S.accelModels)) {
+      if (Array.isArray(S.strataScan)) {
+        const first = S.strataScan.find((x) => x.complete) || S.strataScan[0];
+        r.path = first ? first.main_path : null;
+      } else if (Array.isArray(S.accelModels)) {
         const first = packs.find((x) => x.installed) || packs[0] || (S.strataFiles || [])[0];
         r.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
       }
     } else r.path = locals[0]?.path || null;
   }
   // 设置里换了模型目录、或模型被删掉：选中的路径不在当前引擎的列表里就回到第一个
-  if (r.path && S.accelModels && r.engine === 'strata' && !isStrataPath(r.path)) {
-    const first = packs.find((x) => x.installed) || packs[0] || (S.strataFiles || [])[0];
-    r.path = first ? (first.id ? `strata|${first.id}` : first.path) : null;
+  if (r.path && Array.isArray(S.strataScan) && r.engine === 'strata' && !isStrataPath(r.path) && !S.strataScan.some((x) => x.main_path === r.path)) {
+    const first = S.strataScan.find((x) => x.complete) || S.strataScan[0] || (S.strataFiles || [])[0];
+    r.path = first ? (first.main_path || first.path) : null;
     r.plan = null;
   } else if (r.path && S.local && r.engine !== 'strata' && !locals.some((x) => x.path === r.path)) {
     r.path = locals[0]?.path || null;
@@ -1014,6 +1038,8 @@ function pageRun() {
   }
   // Strata 专用模型的清单按需读取（后端缓存 10 分钟）
   loadAccelModels();
+  // 硬盘上的 Strata 模型（下拉只列已扫描到的，不依赖 HF 清单）
+  loadStrataScan();
   // 用户自己的 .strata 文件（Strata 视图的「用自己的模型文件」）
   if (S.strataFiles === undefined) {
     S.strataFiles = null;
